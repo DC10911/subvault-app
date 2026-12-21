@@ -56,3 +56,7 @@ dialog::backdrop{background:#16223d80}
 @media (prefers-reduced-motion:reduce){.progress i{animation:none;width:100%}}
 pre{white-space:pre-wrap;background:#f6f7fb;border-radius:10px;padding:10px;font-size:13px;overflow-wrap:anywhere}
 #toast.show{display:block}
+.choices{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:8px 0}
+.choices button{min-height:52px}
+.choice{flex-direction:column;align-items:flex-start;text-align:start}.choice small{font-size:12px}
+details{margin:8px 0}summary{cursor:pointer;color:var(--brand);padding:6px 0}
