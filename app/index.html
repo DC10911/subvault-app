@@ -1,0 +1,51 @@
+<!doctype html>
+<html dir="rtl" lang="he">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://api.github.com; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="theme-color" content="#4d43df" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Subvault" />
+  <title>Subvault · המנויים שלי</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="icons/icon-192.png" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo">S</span><b>Subvault</b></div>
+    <button id="lockBtn" class="ghost small" hidden>נעילה</button>
+  </header>
+
+  <main id="main">
+    <noscript>נדרש JavaScript</noscript>
+  </main>
+
+  <nav id="nav" hidden>
+    <button data-page="home"><svg viewBox="0 0 24 24"><path d="M3 10L12 3L21 10V21H15V14H9V21H3Z"/></svg><span>בית</span></button>
+    <button data-page="subs"><svg viewBox="0 0 24 24"><path d="M4 5H20V19H4Z M8 10H16 M8 14H13"/></svg><span>מנויים</span></button>
+    <button data-page="accounts"><svg viewBox="0 0 24 24"><path d="M2 6H22V19H2Z M2 10H22 M6 15H10"/></svg><span>חשבונות</span></button>
+    <button data-page="cancel"><svg viewBox="0 0 24 24"><path d="M21 12A9 9 0 1 1 12 3A9 9 0 0 1 21 12 M8 12L11 15L16 9"/></svg><span>ביטולים</span></button>
+    <button data-page="settings"><svg viewBox="0 0 24 24"><path d="M12 15A3 3 0 1 0 12 9A3 3 0 0 0 12 15Z M4 12H2 M22 12H20 M12 4V2 M12 22V20 M5.6 5.6L4.2 4.2 M19.8 19.8L18.4 18.4 M18.4 5.6L19.8 4.2 M4.2 19.8L5.6 18.4"/></svg><span>הגדרות</span></button>
+  </nav>
+
+  <dialog id="modal">
+    <form id="form" novalidate>
+      <div class="modalhead"><h2 id="modalTitle"></h2><button type="button" class="icon" id="modalClose" aria-label="סגירה">×</button></div>
+      <div id="fields"></div>
+      <p id="formError" class="error" role="alert"></p>
+      <div id="actions" class="actions"></div>
+    </form>
+  </dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script src="vendor/nacl-fast.min.js"></script>
+  <script src="vendor/blake2b.js"></script>
+  <script src="sealedbox.js"></script>
+  <script src="engine.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
