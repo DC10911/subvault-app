@@ -595,7 +595,7 @@ function connectDialog() {
     `<p class="notice">צור טוקן ב-GitHub: Settings → Developer settings → Fine-grained tokens. Repository access: <b>רק המאגר הפרטי</b>. הרשאות: Actions – Read and write · Secrets – Read and write · Contents – Read-only.</p>
      <a class="btn ghost" href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">יצירת טוקן ב-GitHub</a>
      <label for="owner">שם המשתמש ב-GitHub</label><input id="owner" name="owner" dir="ltr" required autocapitalize="off" spellcheck="false" value="${esc(g.owner)}">
-     <label for="repo">שם המאגר הפרטי</label><input id="repo" name="repo" dir="ltr" required autocapitalize="off" spellcheck="false" value="${esc(g.repo || "subvault-data")}">
+     <label for="repo">שם המאגר הפרטי</label><input id="repo" name="repo" dir="ltr" required autocapitalize="off" spellcheck="false" value="${esc(g.repo || "subvault")}">
      <label for="token">טוקן (github_pat_…)</label><input id="token" name="token" type="password" dir="ltr" required autocomplete="off" spellcheck="false">`,
     submitBtn("בדיקה וחיבור"),
     async (d) => {
