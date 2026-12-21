@@ -663,16 +663,17 @@ function cardDialog(slot, preset) {
   const co = existing?.company || preset;
   if (!co) return pickSource();
   const C = COMPANIES[co];
-  const fields = C.fields.map((f) => `<label for="f_${f}">${FIELD[f][0]}</label><input id="f_${f}" name="${f}" type="${FIELD[f][1]}" required autocomplete="off" dir="ltr" ${FIELD[f][2]}>`).join("");
+  const fieldLabel = (f) => (f === "password" ? `הסיסמה שלך לאזור האישי ב${C.name}` : f === "username" ? `שם המשתמש שלך באתר ${C.name}` : FIELD[f][0]);
+  const fields = C.fields.map((f) => `<label for="f_${f}">${fieldLabel(f)}</label>${f === "password" ? `<small>אותה סיסמה שאיתה אתה נכנס לאתר או לאפליקציה של ${esc(C.name)}. לא קוד ה-PIN ולא 3 הספרות שבגב הכרטיס. נכנס רק עם קוד SMS? הגדר סיסמה קבועה דרך "שכחתי סיסמה" באתר של ${esc(C.name)}.</small>` : ""}<input id="f_${f}" name="${f}" type="${FIELD[f][1]}" required autocomplete="off" dir="ltr" ${FIELD[f][2]}>`).join("");
   open(
     (existing ? "עדכון פרטים · " : "חיבור · ") + C.name,
     `<p class="notice">הזן את <b>אותם פרטים שאתה מזין באתר או באפליקציה של ${esc(C.name)}</b>. הפרטים מוצפנים כבר בטלפון ונשמרים רק בכספת הסודות של המאגר הפרטי שלך. אי אפשר לקרוא אותם בחזרה, גם לא מהאפליקציה.</p>
      ${fields}
-     <label for="label">כינוי (לתצוגה)</label><input id="label" name="label" required maxlength="40" value="${esc(existing?.label || C.name)}">
+     <label for="label">שם לתצוגה (לא חובה)</label><small>שם שתזהה בו את החשבון ברשימה, למשל "הכרטיס שלי". לא נשלח לאף אחד.</small><input id="label" name="label" maxlength="40" value="${esc(existing?.label || "")}" placeholder="${esc(C.name)}">
      <p class="muted">${C.kind === "bank" ? "מחשבון הבנק המערכת מזהה הוראות קבע וחיובים ישירים." : "מהכרטיס המערכת מזהה חיובים חוזרים."} האימות הוא כניסה אמיתית לאתר של ${esc(C.name)} בבדיקה הראשונה. רק אם היא מצליחה החשבון יסומן "מחובר ומאומת".</p>`,
     submitBtn(existing ? "עדכון ובדיקה" : "חיבור ובדיקה"),
     async (d) => {
-      const secret = { company: co, label: d.get("label").trim() };
+      const secret = { company: co, label: String(d.get("label") || "").trim() || C.name };
       for (const f of C.fields) secret[f] = String(d.get(f) || "").trim();
       for (const f of ["id", "nationalID"]) if (secret[f] && !validId(secret[f])) throw new Error("מספר תעודת הזהות לא תקין (9 ספרות כולל ספרת ביקורת)");
       if (secret.card6Digits && !/^\d{6}$/.test(secret.card6Digits)) throw new Error("נדרשות 6 ספרות");
