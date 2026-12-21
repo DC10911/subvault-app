@@ -34,18 +34,36 @@ const periods = { monthly: "חודשי", yearly: "שנתי", weekly: "שבועי
 const statusLabel = { active: "פעיל", candidate: "לבדיקה", requested: "ביטול בתהליך", cancelled: "בוטל" };
 const statusTag = { active: "ok", candidate: "warn", requested: "warn", cancelled: "" };
 const COMPANIES = {
-  isracard: { name: "ישראכרט", fields: ["id", "card6Digits", "password"] },
-  amex: { name: "אמריקן אקספרס", fields: ["id", "card6Digits", "password"] },
-  max: { name: "MAX", fields: ["username", "password"] },
-  visaCal: { name: "כאל (Visa Cal)", fields: ["username", "password"] },
-  beyahadBishvilha: { name: "ביחד בשבילך", fields: ["id", "password"] },
-  behatsdaa: { name: "בהצדעה", fields: ["id", "password"] },
+  // חברות כרטיסי אשראי
+  isracard: { name: "ישראכרט", kind: "card", fields: ["id", "card6Digits", "password"], site: "isracard.co.il" },
+  amex: { name: "אמריקן אקספרס", kind: "card", fields: ["id", "card6Digits", "password"], site: "americanexpress.co.il" },
+  max: { name: "MAX", kind: "card", fields: ["username", "password"], site: "max.co.il" },
+  visaCal: { name: "כאל (Visa Cal)", kind: "card", fields: ["username", "password"], site: "cal-online.co.il" },
+  beyahadBishvilha: { name: "ביחד בשבילך", kind: "card", fields: ["id", "password"], site: "" },
+  behatsdaa: { name: "בהצדעה", kind: "card", fields: ["id", "password"], site: "" },
+  // חשבונות בנק (מזהים הוראות קבע וחיובים ישירים מהחשבון)
+  hapoalim: { name: "בנק הפועלים", kind: "bank", fields: ["userCode", "password"], cards: ["isracard", "amex"] },
+  leumi: { name: "בנק לאומי", kind: "bank", fields: ["username", "password"], cards: ["max", "visaCal"] },
+  discount: { name: "בנק דיסקונט", kind: "bank", fields: ["id", "password", "num"], cards: ["visaCal"] },
+  mercantile: { name: "בנק מרכנתיל", kind: "bank", fields: ["id", "password", "num"], cards: ["visaCal"] },
+  mizrahi: { name: "מזרחי טפחות", kind: "bank", fields: ["username", "password"], cards: ["isracard", "max", "visaCal"] },
+  union: { name: "בנק איגוד", kind: "bank", fields: ["username", "password"], cards: ["isracard", "max"] },
+  beinleumi: { name: "הבינלאומי", kind: "bank", fields: ["username", "password"], cards: ["visaCal", "max"] },
+  massad: { name: "בנק מסד", kind: "bank", fields: ["username", "password"], cards: ["visaCal", "max"] },
+  otsarHahayal: { name: "אוצר החייל", kind: "bank", fields: ["username", "password"], cards: ["visaCal", "max"] },
+  pagi: { name: "בנק פאג\"י", kind: "bank", fields: ["username", "password"], cards: ["visaCal", "max"] },
+  yahav: { name: "בנק יהב", kind: "bank", fields: ["username", "nationalID", "password"], cards: ["visaCal", "isracard", "max"] },
 };
+const BANKS = Object.keys(COMPANIES).filter((k) => COMPANIES[k].kind === "bank");
+const CARD_COS = Object.keys(COMPANIES).filter((k) => COMPANIES[k].kind === "card");
 const FIELD = {
   id: ["תעודת זהות", "text", 'inputmode="numeric" maxlength="9" pattern="[0-9]{9}"'],
+  nationalID: ["תעודת זהות", "text", 'inputmode="numeric" maxlength="9" pattern="[0-9]{9}"'],
   card6Digits: ["6 הספרות האחרונות של הכרטיס", "text", 'inputmode="numeric" maxlength="6" pattern="[0-9]{6}"'],
-  username: ["שם משתמש באתר החברה", "text", 'autocapitalize="off" spellcheck="false"'],
-  password: ["סיסמת האתר", "password", ""],
+  username: ["שם משתמש באתר", "text", 'autocapitalize="off" spellcheck="false"'],
+  userCode: ["קוד משתמש", "text", 'autocapitalize="off" spellcheck="false"'],
+  num: ["קוד מזהה (קוד משתמש)", "text", 'autocapitalize="off" spellcheck="false"'],
+  password: ["סיסמה לאתר", "password", ""],
 };
 const MAIL_PROVIDERS = {
   gmail: { name: "Gmail", help: "https://myaccount.google.com/apppasswords" },
@@ -287,7 +305,10 @@ function candidates() {
 
 // ------------------------------------------------------------------ GitHub Actions: sync
 async function syncNow() {
-  if (running.sync) return toast("סנכרון כבר רץ");
+  if (running.sync) {
+    running.again = true; // re-check after the current run, so a just-added account is included
+    return toast("בדיקה כבר רצה. אריץ שוב כשתסתיים");
+  }
   const t0 = Date.now();
   running.sync = { status: "dispatching", url: "" };
   render();
@@ -303,7 +324,10 @@ async function syncNow() {
       toast("הסנכרון הסתיים");
     } else {
       toast("ריצת הסנכרון נכשלה — פרטים בעמוד הבית");
-      syncError = `ריצת הסנכרון הסתיימה ב-${run.conclusion}. אפשר לראות את היומן ב-GitHub.`;
+      syncError =
+        run.conclusion === "startup_failure"
+          ? "GitHub לא הפעיל את הבדיקה כי חשבון ה-GitHub שלך חסום בגלל בעיית חיוב. הפרטים שלך נשמרו, אבל אי אפשר לאמת אותם עד שהחסימה תוסר: github.com/settings/billing"
+          : `ריצת הסנכרון הסתיימה ב-${run.conclusion}. אפשר לראות את היומן ב-GitHub.`;
       state.lastRunUrl = run.html_url;
     }
   } catch (e) {
@@ -312,6 +336,10 @@ async function syncNow() {
   } finally {
     running.sync = null;
     if (state) save();
+    if (running.again && state) {
+      running.again = false;
+      setTimeout(syncNow, 1000);
+    }
   }
 }
 
@@ -447,7 +475,7 @@ function setup() {
       ? `<section class="panel"><h2>חיבור המאגר הפרטי</h2>
         <p>נדרש מאגר <b>פרטי</b> ב-GitHub עם קבצי הסנכרון, וטוקן מסוג Fine-grained שמורשה <b>רק</b> למאגר הזה. ההוראות המדויקות נמצאות במדריך.</p>
         ${btn("חיבור ובדיקה", "connect", "", "primary")}</section>`
-      : `<section class="panel"><h2>השלב הבא</h2><p>הוסף כרטיסים ותיבות דואר, ואז הפעל סנכרון.</p><div class="flex">${btn("לכרטיסים ולתיבות", "accounts", "", "primary")}${state.cards.length || state.mails.length ? btn("סנכרן עכשיו", "sync") : ""}</div></section>`)
+      : `<section class="panel"><h2>השלב הבא</h2><p>הוסף כרטיסים ותיבות דואר, ואז הפעל סנכרון.</p><div class="flex">${btn("לחשבונות ולתיבות", "accounts", "", "primary")}${state.cards.length || state.mails.length ? btn("סנכרן עכשיו", "sync") : ""}</div></section>`)
   );
 }
 
@@ -528,23 +556,23 @@ function subs() {
 
 function cardStatus(card) {
   const r = sync?.cards.find((c) => c.slot === card.slot);
-  if (!r) return `<span class="tag">ממתין לסנכרון</span>`;
-  if (r.ok) return `<span class="tag ok">תקין</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.txns.length} חיובים ב-13 חודשים</small>`;
+  if (!r) return `<span class="tag warn">עדיין לא אומת</span><small>יאומת בבדיקה הראשונה שתצליח להיכנס לחשבון</small>`;
+  if (r.ok) return `<span class="tag ok">מחובר ומאומת</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.txns.length} חיובים ב-13 חודשים</small>`;
   return `<span class="tag bad">שגיאה</span><small class="error">${esc(CARD_ERRORS[r.errorType] || "שגיאה: " + (r.errorMessage || r.errorType))}${r.skipped ? " (לא נוסה שוב)" : ""}</small>${r.txns?.length ? `<small>מוצגים נתונים קודמים${r.lastOkAt ? " מ-" + esc(when(r.lastOkAt)) : ""}</small>` : ""}`;
 }
 function mailStatus(m) {
   const r = sync?.mails.find((x) => x.slot === m.slot);
-  if (!r) return `<span class="tag">ממתין לסנכרון</span>`;
-  if (r.ok !== false) return `<span class="tag ok">תקין</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.scanned} הודעות רלוונטיות · ${r.receipts.length} קבלות</small>`;
+  if (!r) return `<span class="tag warn">עדיין לא אומת</span><small>יאומת בבדיקה הראשונה שתצליח להיכנס לחשבון</small>`;
+  if (r.ok !== false) return `<span class="tag ok">מחובר ומאומת</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.scanned} הודעות רלוונטיות · ${r.receipts.length} קבלות</small>`;
   return `<span class="tag bad">שגיאה</span><small class="error">${esc(MAIL_ERRORS[r.error] || r.error)}</small>`;
 }
 function accounts() {
   if (!state.gh || !state.dataKey) return `<p class="notice warn">קודם יש לחבר את המאגר הפרטי. ${btn("להגדרה", "setup", "", "primary small")}</p>`;
   return (
-    `<section class="panel"><div class="flex"><h2 class="grow">כרטיסי אשראי</h2><span class="tag">${state.cards.length}/10</span></div>
+    `<section class="panel"><div class="flex"><h2 class="grow">בנקים וכרטיסי אשראי</h2><span class="tag">${state.cards.length}/10</span></div>
       <p class="muted">חיבור דרך אתר חברת האשראי עם הספרייה הפתוחה israeli-bank-scrapers. הפרטים נשמרים מוצפנים ב-GitHub Secrets בלבד — לא בטלפון ולא בקבצים.</p>
       ${state.cards.map((c) => `<div class="row"><div class="grow"><b>${esc(c.label)}</b><small>${esc(COMPANIES[c.company]?.name || c.company)}${c.hint ? " · " + esc(c.hint) : ""}</small>${cardStatus(c)}</div><div class="flex">${btn("עדכון פרטים", "editcard", c.slot, "ghost small")}${btn("הסרה", "rmcard", c.slot, "danger small")}</div></div>`).join("") || empty("לא חוברו כרטיסים")}
-      ${state.cards.length < MAX_SLOTS ? btn("＋ חיבור כרטיס", "addcard", "", "primary") : ""}</section>` +
+      ${state.cards.length < MAX_SLOTS ? btn("＋ חיבור בנק / כרטיס אשראי", "addcard", "", "primary") : ""}</section>` +
     `<section class="panel"><div class="flex"><h2 class="grow">תיבות דואר</h2><span class="tag">${state.mails.length}/10</span></div>
       <p class="muted">חיבור באמצעות סיסמת אפליקציה (לא הסיסמה הרגילה). משמש לזיהוי קבלות מנוי, לאיתור אישורי ביטול ולשליחת בקשות ביטול מהכתובת שלך.</p>
       ${state.mails.map((m) => `<div class="row"><div class="grow"><b>${esc(m.address)}</b><small>${esc(MAIL_PROVIDERS[m.provider]?.name || "")}</small>${mailStatus(m)}</div><div class="flex">${btn("עדכון סיסמה", "editmail", m.slot, "ghost small")}${btn("הסרה", "rmmail", m.slot, "danger small")}</div></div>`).join("") || empty("לא חוברו תיבות")}
@@ -630,40 +658,66 @@ function connectDialog() {
   );
 }
 
-function cardDialog(slot) {
+function cardDialog(slot, preset) {
   const existing = state.cards.find((c) => c.slot === slot);
-  const company = existing?.company || "isracard";
-  const fieldsFor = (co) =>
-    COMPANIES[co].fields.map((f) => `<label for="f_${f}">${FIELD[f][0]}</label><input id="f_${f}" name="${f}" type="${FIELD[f][1]}" required autocomplete="off" dir="ltr" ${FIELD[f][2]}>`).join("");
+  const co = existing?.company || preset;
+  if (!co) return pickSource();
+  const C = COMPANIES[co];
+  const fields = C.fields.map((f) => `<label for="f_${f}">${FIELD[f][0]}</label><input id="f_${f}" name="${f}" type="${FIELD[f][1]}" required autocomplete="off" dir="ltr" ${FIELD[f][2]}>`).join("");
   open(
-    existing ? "עדכון פרטי כרטיס" : "חיבור כרטיס אשראי",
-    `<p class="notice">הפרטים מוצפנים בטלפון במפתח הציבורי של המאגר ונשלחים ישירות ל-GitHub Secrets. אי אפשר לקרוא אותם בחזרה — גם לא מהאפליקציה.</p>
-     <label for="company">חברת האשראי</label><select id="company" name="company" ${existing ? "disabled" : ""}>${Object.entries(COMPANIES).map(([k, v]) => `<option value="${k}" ${k === company ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>
-     <div id="cfields">${fieldsFor(company)}</div>
-     <label for="label">כינוי (לתצוגה)</label><input id="label" name="label" required maxlength="40" value="${esc(existing?.label || "")}" placeholder="למשל: ישראכרט פרטי">
-     <p class="muted">אם החברה דורשת קוד חד-פעמי (SMS) בכל כניסה, הסנכרון האוטומטי לא יצליח והאפליקציה תציג זאת.</p>`,
-    submitBtn(existing ? "עדכון" : "חיבור"),
+    (existing ? "עדכון פרטים · " : "חיבור · ") + C.name,
+    `<p class="notice">הזן את <b>אותם פרטים שאתה מזין באתר או באפליקציה של ${esc(C.name)}</b>. הפרטים מוצפנים כבר בטלפון ונשמרים רק בכספת הסודות של המאגר הפרטי שלך. אי אפשר לקרוא אותם בחזרה, גם לא מהאפליקציה.</p>
+     ${fields}
+     <label for="label">כינוי (לתצוגה)</label><input id="label" name="label" required maxlength="40" value="${esc(existing?.label || C.name)}">
+     <p class="muted">${C.kind === "bank" ? "מחשבון הבנק המערכת מזהה הוראות קבע וחיובים ישירים." : "מהכרטיס המערכת מזהה חיובים חוזרים."} האימות הוא כניסה אמיתית לאתר של ${esc(C.name)} בבדיקה הראשונה. רק אם היא מצליחה החשבון יסומן "מחובר ומאומת".</p>`,
+    submitBtn(existing ? "עדכון ובדיקה" : "חיבור ובדיקה"),
     async (d) => {
-      const co = existing?.company || d.get("company");
       const secret = { company: co, label: d.get("label").trim() };
-      for (const f of COMPANIES[co].fields) secret[f] = String(d.get(f) || "").trim();
-      if (secret.id && !validId(secret.id)) throw new Error("מספר תעודת זהות לא תקין");
+      for (const f of C.fields) secret[f] = String(d.get(f) || "").trim();
+      for (const f of ["id", "nationalID"]) if (secret[f] && !validId(secret[f])) throw new Error("מספר תעודת הזהות לא תקין (9 ספרות כולל ספרת ביקורת)");
       if (secret.card6Digits && !/^\d{6}$/.test(secret.card6Digits)) throw new Error("נדרשות 6 ספרות");
       const s = existing ? existing.slot : freeSlot(state.cards);
-      if (!s) throw new Error("הגעת למגבלה של 10 כרטיסים");
+      if (!s) throw new Error("הגעת למגבלה של 10 חשבונות");
       await gh().putSecret("SV_CARD_" + s, JSON.stringify(secret));
-      const names = await gh().secretNames();
-      if (!names.includes("SV_CARD_" + s)) throw new Error("GitHub לא אישר את שמירת הסוד");
-      const hint = secret.card6Digits ? "•••• " + secret.card6Digits.slice(-4) : secret.username ? secret.username.slice(0, 2) + "•••" : "ת.ז. •••" + (secret.id || "").slice(-3);
+      if (!(await gh().secretNames()).includes("SV_CARD_" + s)) throw new Error("GitHub לא אישר את שמירת הפרטים");
+      const hint = secret.card6Digits ? "•••• " + secret.card6Digits.slice(-4) : "";
       const meta = { slot: s, company: co, label: secret.label, hint, addedAt: new Date().toISOString() };
       state.cards = [...state.cards.filter((c) => c.slot !== s), meta].sort((a, b) => a.slot - b.slot);
-      log(meta.label, existing ? "פרטי כרטיס עודכנו" : "כרטיס חובר");
+      log(meta.label, existing ? "פרטים עודכנו" : "חשבון נוסף, ממתין לאימות");
       close();
       await save();
-      toast("נשמר. הנתונים יופיעו אחרי הסנכרון הבא");
+      toast("נשמר. מתחיל בדיקת חיבור אמיתית…");
+      syncNow();
     },
   );
-  $("#company").onchange = (e) => ($("#cfields").innerHTML = fieldsFor(e.target.value));
+}
+
+function pickSource() {
+  open(
+    "חיבור חשבון · שלב 1",
+    `<p>באיזה בנק החשבון שלך?</p>
+     <div class="choices">${BANKS.map((b) => btn(COMPANIES[b].name, "pickbank", b, "secondary")).join("")}</div>
+     <p class="muted">הכרטיס לא קשור לבנק (למשל כרטיס של ארגון)? ${btn("כל חברות הכרטיסים", "pickbank", "", "ghost small")}</p>`,
+    "",
+  );
+}
+
+function pickCard(bank) {
+  const B = COMPANIES[bank];
+  const likely = B ? B.cards : CARD_COS;
+  const others = CARD_COS.filter((c) => !likely.includes(c));
+  const opt = (k) => `<button type="button" class="secondary choice" data-action="pickco" data-id="${k}"><b>${esc(COMPANIES[k].name)}</b>${COMPANIES[k].site ? `<small dir="ltr">${COMPANIES[k].site}</small>` : ""}</button>`;
+  open(
+    "חיבור חשבון · שלב 2" + (B ? " · " + B.name : ""),
+    (B
+      ? `<h3>חשבון הבנק</h3><div class="choices"><button type="button" class="secondary choice" data-action="pickco" data-id="${bank}"><b>חשבון העו״ש ב${esc(B.name)}</b><small>הוראות קבע וחיובים ישירים</small></button></div>
+         <h3>כרטיסי אשראי</h3><p class="muted">הכרטיסים של ${esc(B.name)} מנוהלים בדרך כלל ע״י:</p>`
+      : `<h3>חברות כרטיסי אשראי</h3>`) +
+      `<div class="choices">${likely.map(opt).join("")}</div>` +
+      (B && others.length ? `<details><summary>חברה אחרת</summary><div class="choices">${others.map(opt).join("")}</div></details>` : "") +
+      `<p class="muted">לא בטוח? שם החברה מופיע על גב הכרטיס, בהודעות ה-SMS על עסקאות, ובאפליקציה שבה אתה רואה את פירוט החיובים.</p>`,
+    btn("חזרה", "addcard", "", "ghost"),
+  );
 }
 
 function mailDialog(slot) {
@@ -693,7 +747,8 @@ function mailDialog(slot) {
       log(secret.address, existing ? "סיסמת אפליקציה עודכנה" : "תיבת דואר חוברה");
       close();
       await save();
-      toast("נשמר. התיבה תיבדק בסנכרון הבא");
+      toast("נשמר. מתחיל בדיקת חיבור אמיתית…");
+      syncNow();
     },
   );
   const help = () => {
@@ -822,6 +877,8 @@ document.addEventListener("click", async (e) => {
       case "sync": close(); syncNow(); break;
       case "lock": relock(); break;
       case "addcard": cardDialog(null); break;
+      case "pickbank": pickCard(id); break;
+      case "pickco": cardDialog(null, id); break;
       case "editcard": cardDialog(Number(id)); break;
       case "addmail": close(); mailDialog(null); break;
       case "editmail": mailDialog(Number(id)); break;
