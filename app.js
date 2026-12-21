@@ -1,0 +1,949 @@
+// Subvault phone app — private subscription manager.
+// Data flow: phone (encrypted vault) ⇄ GitHub REST API ⇄ private repo (Actions secrets + encrypted results).
+import * as vault from "./vault.js";
+import { client } from "./gh.js";
+
+const E = window.Engine;
+const $ = (s, r = document) => r.querySelector(s);
+const MAX_SLOTS = 10;
+const IDLE_LOCK_MS = 10 * 60 * 1000;
+
+// ------------------------------------------------------------------ state
+let state = null; // decrypted vault content (null = locked)
+let page = "home";
+let sync = null; // decrypted sync result (memory only)
+let syncError = null;
+let running = { sync: null, cancels: new Set() };
+let search = "", filter = "all";
+let lastActivity = Date.now();
+
+const blank = () => ({ v: 3, subs: [], logs: [], dismissed: [], gh: null, dataKey: null, cards: [], mails: [], outbox: [], profile: { name: "" }, lastSync: null });
+
+// ------------------------------------------------------------------ helpers
+const pretty = (name) => {
+  const k = E.merchantKey(name);
+  return k ? k.replace(/(^|\s)\p{Ll}/gu, (c) => c.toUpperCase()) : String(name || "");
+};
+// ISO dates break inside right-to-left text ("2026--12-03"): show them as d.m.yyyy
+const dd = (x) => String(x ?? "").replace(/(\d{4})-(\d{2})-(\d{2})/g, (_, y, m, d) => `${+d}.${+m}.${y}`);
+const esc = (x) => String(x ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const uid = () => crypto.randomUUID();
+const today = () => new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Jerusalem" });
+const when = (iso) => (iso ? new Date(iso).toLocaleString("he-IL", { dateStyle: "short", timeStyle: "short" }) : "—");
+const periods = { monthly: "חודשי", yearly: "שנתי", weekly: "שבועי", quarterly: "רבעוני" };
+const statusLabel = { active: "פעיל", candidate: "לבדיקה", requested: "ביטול בתהליך", cancelled: "בוטל" };
+const statusTag = { active: "ok", candidate: "warn", requested: "warn", cancelled: "" };
+const COMPANIES = {
+  isracard: { name: "ישראכרט", fields: ["id", "card6Digits", "password"] },
+  amex: { name: "אמריקן אקספרס", fields: ["id", "card6Digits", "password"] },
+  max: { name: "MAX", fields: ["username", "password"] },
+  visaCal: { name: "כאל (Visa Cal)", fields: ["username", "password"] },
+  beyahadBishvilha: { name: "ביחד בשבילך", fields: ["id", "password"] },
+  behatsdaa: { name: "בהצדעה", fields: ["id", "password"] },
+};
+const FIELD = {
+  id: ["תעודת זהות", "text", 'inputmode="numeric" maxlength="9" pattern="[0-9]{9}"'],
+  card6Digits: ["6 הספרות האחרונות של הכרטיס", "text", 'inputmode="numeric" maxlength="6" pattern="[0-9]{6}"'],
+  username: ["שם משתמש באתר החברה", "text", 'autocapitalize="off" spellcheck="false"'],
+  password: ["סיסמת האתר", "password", ""],
+};
+const MAIL_PROVIDERS = {
+  gmail: { name: "Gmail", help: "https://myaccount.google.com/apppasswords" },
+  yahoo: { name: "Yahoo", help: "https://login.yahoo.com/account/security" },
+  icloud: { name: "iCloud", help: "https://account.apple.com/account/manage" },
+  other: { name: "אחר (IMAP/SMTP)", help: "" },
+};
+const CARD_ERRORS = {
+  INVALID_PASSWORD: "פרטי ההתחברות נדחו. הסנכרון לכרטיס הזה הושהה כדי לא לנעול את החשבון באתר החברה — עדכן פרטים.",
+  CHANGE_PASSWORD: "חברת האשראי דורשת להחליף סיסמה. החלף אותה באתר/באפליקציה של החברה ועדכן כאן.",
+  ACCOUNT_BLOCKED: "החשבון באתר החברה חסום. פנה לחברה, ואחר כך עדכן פרטים כאן.",
+  TIMEOUT: "אתר החברה לא הגיב בזמן. ננסה שוב בסנכרון הבא. אם זה חוזר — ייתכן שהאתר חוסם גישה משרתי GitHub.",
+  TWO_FACTOR_RETRIEVER_MISSING: "החברה דרשה קוד חד-פעמי (OTP). סנכרון אוטומטי אינו אפשרי לכרטיס הזה כרגע.",
+  INVALID_SECRET: "הסוד השמור ב-GitHub פגום. הסר את הכרטיס והוסף אותו מחדש.",
+};
+const MAIL_ERRORS = {
+  AUTH: "הסיסמה נדחתה. ודא שזו סיסמת אפליקציה (לא הסיסמה הרגילה) ושגישת IMAP פעילה.",
+  CONNECT: "לא ניתן להתחבר לשרת הדואר. ננסה שוב בסנכרון הבא.",
+  INVALID_SECRET: "הסוד השמור ב-GitHub פגום. הסר את התיבה והוסף אותה מחדש.",
+};
+const CANCEL_LINKS = [
+  [/google play/, "https://play.google.com/store/account/subscriptions"],
+  [/apple|icloud|app store|itunes/, "https://apps.apple.com/account/subscriptions"],
+  [/netflix/, "https://www.netflix.com/cancelplan"],
+  [/spotify/, "https://www.spotify.com/account/subscription/"],
+  [/youtube/, "https://www.youtube.com/paid_memberships"],
+  [/microsoft|xbox|office/, "https://account.microsoft.com/services"],
+  [/adobe/, "https://account.adobe.com/plans"],
+  [/openai|chatgpt/, "https://chatgpt.com/#settings/Subscription"],
+  [/disney/, "https://www.disneyplus.com/account"],
+  [/paypal/, "https://www.paypal.com/myaccount/autopay/"],
+  [/dropbox/, "https://www.dropbox.com/account/plan"],
+  [/amazon|prime/, "https://www.amazon.com/mc"],
+  [/linkedin/, "https://www.linkedin.com/premium/manage/"],
+];
+const cancelLink = (s) => s.url || CANCEL_LINKS.find(([re]) => re.test(E.norm(s.name)))?.[1] || "";
+
+function fmt(n, c) {
+  try {
+    return new Intl.NumberFormat("he-IL", { style: "currency", currency: c || "ILS", maximumFractionDigits: 2 }).format(n);
+  } catch {
+    return Number(n).toFixed(2) + " " + (c || "");
+  }
+}
+const monthly = (s) => s.amount * ({ monthly: 1, yearly: 1 / 12, weekly: 52 / 12, quarterly: 1 / 3 }[s.period] || 0);
+function sum(items) {
+  const t = {};
+  for (const s of items) t[s.currency] = (t[s.currency] || 0) + monthly(s);
+  return Object.entries(t).map(([c, n]) => fmt(n, c)).join(" · ") || fmt(0, "ILS");
+}
+const active = () => state.subs.filter((s) => s.status === "active" || s.status === "requested");
+const btn = (label, action, id = "", cls = "secondary") => `<button type="button" class="${cls}" data-action="${action}" data-id="${esc(id)}">${esc(label)}</button>`;
+const tag = (s) => `<span class="tag ${statusTag[s.status] || ""}">${esc(statusLabel[s.status] || s.status)}</span>`;
+const empty = (t, d = "") => `<div class="empty"><b>${esc(t)}</b>${d ? `<p>${esc(d)}</p>` : ""}</div>`;
+const gh = () => client(state.gh);
+
+function toast(t) {
+  const el = $("#toast");
+  (modal.open ? modal : document.body).append(el);
+  el.textContent = t;
+  el.classList.add("show");
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => el.classList.remove("show"), 4000);
+}
+function log(name, action) {
+  state.logs.unshift({ name, action, time: new Date().toISOString() });
+  state.logs.length = Math.min(state.logs.length, 300);
+}
+async function save() {
+  try {
+    await vault.save(state);
+  } catch {
+    toast("שמירה מוצפנת נכשלה — בדוק אחסון בדפדפן");
+  }
+  render();
+}
+function validId(id) {
+  if (!/^\d{9}$/.test(id)) return false;
+  let s = 0;
+  for (let i = 0; i < 9; i++) {
+    let d = Number(id[i]) * ((i % 2) + 1);
+    s += d > 9 ? d - 9 : d;
+  }
+  return s % 10 === 0;
+}
+const freeSlot = (list) => [...Array(MAX_SLOTS)].map((_, i) => i + 1).find((n) => !list.some((x) => x.slot === n));
+
+// ------------------------------------------------------------------ modal
+const modal = $("#modal"), form = $("#form");
+function open(title, html, actions, onSubmit, { locked = false } = {}) {
+  $("#modalTitle").textContent = title;
+  $("#fields").innerHTML = html;
+  $("#actions").innerHTML = actions;
+  $("#formError").textContent = "";
+  $("#modalClose").hidden = locked;
+  modal.oncancel = locked ? (e) => e.preventDefault() : null;
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (!form.reportValidity()) return;
+    const submit = form.querySelector("[type=submit]");
+    if (submit) submit.disabled = true;
+    $("#formError").textContent = "";
+    try {
+      await onSubmit?.(new FormData(form));
+    } catch (err) {
+      $("#formError").textContent = (err.message || "הפעולה נכשלה") + (err.hint ? " — " + err.hint : "");
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  };
+  if (!modal.open) modal.showModal();
+}
+const submitBtn = (l) => `<button class="primary" type="submit">${esc(l)}</button>`;
+const close = () => modal.open && modal.close();
+$("#modalClose").onclick = close;
+
+// ------------------------------------------------------------------ lock / unlock
+function showLock() {
+  state = null;
+  sync = null;
+  $("#nav").hidden = true;
+  $("#lockBtn").hidden = true;
+  $("#main").innerHTML = "";
+  const first = !vault.exists();
+  open(
+    first ? "יצירת כספת פרטית" : "פתיחת הכספת",
+    (first
+      ? `<p>כל הנתונים במכשיר מוצפנים בסיסמה שתבחר כאן (AES-256, PBKDF2 600,000 סבבים). <b>אין שחזור סיסמה.</b></p>`
+      : `<p>הזן את סיסמת הכספת.</p>`) +
+      `<label for="pass">סיסמת כספת (12 תווים לפחות)</label><input id="pass" name="pass" type="password" minlength="12" required autocomplete="${first ? "new-password" : "current-password"}">` +
+      (first
+        ? `<label for="again">אימות סיסמה</label><input id="again" name="again" type="password" minlength="12" required autocomplete="new-password">
+           <label class="check"><input type="checkbox" required> הבנתי שאם אשכח את הסיסמה, הנתונים במכשיר לא ניתנים לשחזור</label>`
+        : ""),
+    submitBtn(first ? "יצירה" : "פתיחה") + (first ? "" : `<button type="button" class="ghost" data-action="forgot">שכחתי סיסמה</button>`),
+    async (d) => {
+      if (first) {
+        if (d.get("pass") !== d.get("again")) throw new Error("הסיסמאות שונות");
+        state = await vault.create(d.get("pass"), blank());
+      } else {
+        state = { ...blank(), ...(await vault.open(d.get("pass"))) };
+      }
+      close();
+      afterUnlock();
+    },
+    { locked: true },
+  );
+}
+
+function afterUnlock() {
+  lastActivity = Date.now();
+  $("#nav").hidden = false;
+  $("#lockBtn").hidden = false;
+  page = state.gh && state.dataKey ? "home" : "setup";
+  render();
+  if (state.gh && state.dataKey) {
+    loadData();
+    resumeOutbox();
+  }
+}
+
+async function relock() {
+  close();
+  await vault.lock();
+  showLock();
+}
+$("#lockBtn").onclick = relock;
+for (const ev of ["pointerdown", "keydown", "scroll"]) addEventListener(ev, () => (lastActivity = Date.now()), { passive: true });
+setInterval(() => {
+  if (state && Date.now() - lastActivity > IDLE_LOCK_MS && !running.sync && !running.cancels.size) relock();
+}, 15000);
+
+// ------------------------------------------------------------------ data from the private repo
+async function loadData() {
+  try {
+    const env = await gh().dataFile("sync.enc.json");
+    if (!env) {
+      sync = null;
+      syncError = null;
+    } else {
+      sync = await vault.openEnvelope(env, state.dataKey, "sync");
+      syncError = null;
+      state.lastSync = {
+        at: sync.generatedAt,
+        cardsOk: sync.cards.filter((c) => c.ok).length,
+        cards: sync.cards.length,
+        mailsOk: sync.mails.filter((m) => m.ok !== false).length,
+        mails: sync.mails.length,
+      };
+      // labels from the sync file restore accounts on a new phone
+      for (const c of sync.cards) if (!state.cards.some((x) => x.slot === c.slot)) state.cards.push({ slot: c.slot, company: c.company, label: c.label, hint: "", restored: true });
+      for (const m of sync.mails) if (!state.mails.some((x) => x.slot === m.slot)) state.mails.push({ slot: m.slot, address: m.address, label: m.label, provider: "", restored: true });
+      await vault.save(state);
+    }
+  } catch (e) {
+    syncError = e.name === "OperationError" ? "לא ניתן לפענח את נתוני הסנכרון: מפתח ההצפנה השתנה. הרץ סנכרון חדש." : e.message + (e.hint ? " — " + e.hint : "");
+  }
+  render();
+}
+
+function allRows() {
+  if (!sync) return [];
+  return sync.cards.flatMap((c) => (c.txns || []).map((t) => ({ ...t, card: c.slot })));
+}
+function allConfirmations() {
+  if (!sync) return [];
+  return sync.mails.flatMap((m) => (m.confirmations || []).map((c) => ({ ...c, mail: m.slot })));
+}
+const candKey = (c) => [c.key || E.merchantKey(c.name), c.currency, c.period].join("|");
+function matchesSub(c) {
+  return state.subs.some(
+    (s) =>
+      (s.key || E.merchantKey(s.name)) === (c.key || E.merchantKey(c.name)) &&
+      s.currency === c.currency &&
+      (s.period === c.period || Math.abs(s.amount - c.amount) <= Math.max(1, c.amount * 0.15)),
+  );
+}
+function candidates() {
+  if (!sync) return [];
+  const out = [];
+  for (const card of sync.cards) {
+    const rows = card.txns || [];
+    for (const c of E.detect(rows, { today: today(), source: "כרטיס · " + card.label })) out.push({ ...c, name: pretty(c.name), raw: c.name, card: card.slot });
+  }
+  for (const m of sync.mails) {
+    for (const r of m.receipts || []) {
+      const c = E.receipt(`From: ${r.from}\nSubject: ${r.subject}\n${r.text}`);
+      if (c) out.push({ ...c, mail: m.slot, email: "", evidence: `${c.evidence} · ${r.date}`, source: "מייל · " + m.label, senderAddress: r.fromAddress });
+    }
+  }
+  const seen = new Set();
+  return out.filter((c) => {
+    const k = candKey(c);
+    if (seen.has(k) || state.dismissed.includes(k) || matchesSub(c)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+// ------------------------------------------------------------------ GitHub Actions: sync
+async function syncNow() {
+  if (running.sync) return toast("סנכרון כבר רץ");
+  const t0 = Date.now();
+  running.sync = { status: "dispatching", url: "" };
+  render();
+  try {
+    await gh().dispatch("sync.yml", state.gh.branch);
+    log("סנכרון", "הופעל ידנית");
+    const run = await waitForRun("sync.yml", t0, (r) => true, (s) => {
+      running.sync = s;
+      render();
+    });
+    if (run.conclusion === "success") {
+      await loadData();
+      toast("הסנכרון הסתיים");
+    } else {
+      toast("ריצת הסנכרון נכשלה — פרטים בעמוד הבית");
+      syncError = `ריצת הסנכרון הסתיימה ב-${run.conclusion}. אפשר לראות את היומן ב-GitHub.`;
+      state.lastRunUrl = run.html_url;
+    }
+  } catch (e) {
+    syncError = e.message + (e.hint ? " — " + e.hint : "");
+    toast("הפעלת הסנכרון נכשלה");
+  } finally {
+    running.sync = null;
+    if (state) save();
+  }
+}
+
+/** Polls workflow runs created after t0 until one matches and completes (max 40 min). */
+async function waitForRun(file, t0, match, onStatus) {
+  const deadline = t0 + 40 * 60 * 1000;
+  let run = null;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, run ? 10000 : 4000));
+    if (!state) throw new Error("locked");
+    const runs = await gh().runs(file, 15);
+    run = runs.find((r) => Date.parse(r.created_at) >= t0 - 90000 && r.event === "workflow_dispatch" && match(r)) || null;
+    if (run) {
+      onStatus?.({ status: run.status, url: run.html_url });
+      if (run.status === "completed") return run;
+    }
+  }
+  throw new Error("הריצה לא הסתיימה בזמן. בדוק את לשונית Actions במאגר.");
+}
+
+// ------------------------------------------------------------------ GitHub Actions: cancel
+async function dispatchCancel(sub, { slot, to, name, account }) {
+  const ref = uid();
+  const t0 = Date.now();
+  const entry = { ref, subId: sub.id, slot, to, service: sub.name, at: new Date().toISOString(), status: "dispatched" };
+  await gh().dispatch("cancel.yml", state.gh.branch, { ref, slot: String(slot), to, service: sub.name.slice(0, 100), name: name || "", account: account || "" });
+  state.outbox.unshift(entry);
+  sub.prevStatus = sub.status;
+  sub.status = "requested";
+  sub.cancelRequestedAt = today();
+  sub.email = to;
+  sub.cancellationNote = `בקשת ביטול נשלחת מ-${mailLabel(slot)} אל ${to}…`;
+  log(sub.name, "בקשת ביטול במייל הופעלה");
+  await save();
+  watchCancel(entry, t0);
+}
+
+async function watchCancel(entry, t0 = Date.parse(entry.at)) {
+  if (running.cancels.has(entry.ref)) return;
+  running.cancels.add(entry.ref);
+  try {
+    const deadline = t0 + 15 * 60 * 1000;
+    while (Date.now() < deadline && state) {
+      await new Promise((r) => setTimeout(r, 7000));
+      if (!state) return;
+      const env = await gh().dataFile(`outbox/${entry.ref}.enc.json`).catch(() => null);
+      if (env) {
+        const res = await vault.openEnvelope(env, state.dataKey, "outbox");
+        applyCancelResult(entry, res);
+        return;
+      }
+      const runs = await gh().runs("cancel.yml", 10).catch(() => []);
+      const run = runs.find((r) => r.display_title === "cancel " + entry.ref);
+      if (run && run.status === "completed" && run.conclusion !== "success") {
+        // the job failed before writing a receipt
+        applyCancelResult(entry, { ok: false, error: "RUN_FAILED", runUrl: run.html_url });
+        return;
+      }
+    }
+  } finally {
+    running.cancels.delete(entry.ref);
+  }
+}
+
+function applyCancelResult(entry, res) {
+  if (!state) return;
+  const sub = state.subs.find((s) => s.id === entry.subId);
+  entry.status = res.ok ? "sent" : "failed";
+  entry.result = { ok: !!res.ok, messageId: res.messageId || null, error: res.error || null, response: res.response || "", runUrl: res.runUrl || "" };
+  if (sub) {
+    if (res.ok) {
+      sub.cancellationNote = `נשלח מ-${res.from || mailLabel(entry.slot)} אל ${entry.to} ב-${when(res.at)}. שרת הדואר אישר קבלה${res.messageId ? " (Message-ID: " + res.messageId + ")" : ""}. ממתין לאישור מהספק.`;
+      log(sub.name, "בקשת ביטול נשלחה ואומתה ע״י שרת הדואר");
+    } else {
+      sub.status = sub.prevStatus && sub.prevStatus !== "requested" ? sub.prevStatus : "active";
+      sub.cancellationNote = `השליחה נכשלה (${res.error || "שגיאה"}). לא נשלחה בקשה.`;
+      log(sub.name, "שליחת בקשת ביטול נכשלה: " + (res.error || ""));
+    }
+  }
+  toast(res.ok ? "בקשת הביטול נשלחה" : "שליחת בקשת הביטול נכשלה");
+  save();
+}
+
+function resumeOutbox() {
+  for (const e of state.outbox) if (e.status === "dispatched" && Date.now() - Date.parse(e.at) < 15 * 60 * 1000) watchCancel(e);
+  for (const e of state.outbox) if (e.status === "dispatched" && Date.now() - Date.parse(e.at) >= 15 * 60 * 1000) checkOutboxOnce(e);
+}
+async function checkOutboxOnce(e) {
+  try {
+    const env = await gh().dataFile(`outbox/${e.ref}.enc.json`);
+    if (env) applyCancelResult(e, await vault.openEnvelope(env, state.dataKey, "outbox"));
+  } catch {}
+}
+const mailLabel = (slot) => state.mails.find((m) => m.slot === Number(slot))?.address || "תיבה " + slot;
+
+// ------------------------------------------------------------------ pages
+const titles = { setup: "הגדרה ראשונית", home: "המנויים שלי", subs: "מנויים", accounts: "כרטיסים ותיבות", cancel: "ביטולים ואימות", settings: "הגדרות ופרטיות" };
+
+function render() {
+  if (!state) return;
+  document.querySelectorAll("#nav button").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
+  const views = { setup, home, subs, accounts, cancel: cancelPage, settings };
+  $("#main").innerHTML = `<h1>${esc(titles[page])}</h1>` + views[page]();
+  if (page === "subs") {
+    const refresh = () => ($("#results").innerHTML = subList(filtered()));
+    $("#search").oninput = (e) => ((search = e.target.value), refresh());
+    $("#filter").onchange = (e) => ((filter = e.target.value), refresh());
+  }
+}
+function go(p) {
+  page = p;
+  search = "";
+  filter = "all";
+  render();
+  scrollTo(0, 0);
+}
+
+function setupSteps() {
+  const steps = [
+    [!!state.gh, "חיבור למאגר הפרטי ב-GitHub", "המאגר מריץ את הסנכרון בענן, בחינם, גם כשהטלפון כבוי."],
+    [!!state.dataKey, "מפתח הצפנה לנתוני הסנכרון", "נוצר אוטומטית בטלפון ונשמר כסוד מוצפן במאגר."],
+    [state.cards.length > 0, "הוספת כרטיסי אשראי (עד 10)", "פרטי הכניסה נשלחים מוצפנים ישירות ל-GitHub Secrets."],
+    [state.mails.length > 0, "הוספת תיבות דואר (עד 10)", "בעזרת סיסמת אפליקציה. משמשת לזיהוי קבלות ולשליחת בקשות ביטול."],
+    [!!state.lastSync, "סנכרון ראשון", "בדרך כלל 3–10 דקות."],
+  ];
+  return `<ol class="steps">${steps.map(([done, t, d]) => `<li class="${done ? "done" : ""}"><b>${esc(t)}</b><small>${esc(d)}</small></li>`).join("")}</ol>`;
+}
+
+function setup() {
+  return (
+    `<section class="panel">${setupSteps()}</section>` +
+    (!state.gh || !state.dataKey
+      ? `<section class="panel"><h2>חיבור המאגר הפרטי</h2>
+        <p>נדרש מאגר <b>פרטי</b> ב-GitHub עם קבצי הסנכרון, וטוקן מסוג Fine-grained שמורשה <b>רק</b> למאגר הזה. ההוראות המדויקות נמצאות במדריך.</p>
+        ${btn("חיבור ובדיקה", "connect", "", "primary")}</section>`
+      : `<section class="panel"><h2>השלב הבא</h2><p>הוסף כרטיסים ותיבות דואר, ואז הפעל סנכרון.</p><div class="flex">${btn("לכרטיסים ולתיבות", "accounts", "", "primary")}${state.cards.length || state.mails.length ? btn("סנכרן עכשיו", "sync") : ""}</div></section>`)
+  );
+}
+
+function syncPanel() {
+  const ls = state.lastSync;
+  const r = running.sync;
+  return `<section class="panel"><div class="flex"><h2 class="grow">סנכרון</h2>${r ? "" : btn("סנכרן עכשיו", "sync", "", "primary")}</div>
+    ${r ? `<p>הסנכרון ${r.status === "in_progress" ? "רץ ב-GitHub" : r.status === "queued" ? "ממתין בתור ב-GitHub" : "מופעל"}… בדרך כלל 3–10 דקות. אפשר להמשיך להשתמש באפליקציה.</p><div class="progress"><i></i></div>` : ""}
+    ${syncError ? `<p class="notice bad">${esc(syncError)}${state.lastRunUrl ? ` <a href="${esc(state.lastRunUrl)}" target="_blank" rel="noopener">ליומן הריצה</a>` : ""}</p>` : ""}
+    ${ls ? `<dl class="kv"><dt>עדכון אחרון</dt><dd>${esc(when(ls.at))}</dd><dt>כרטיסים</dt><dd>${ls.cardsOk}/${ls.cards} תקינים</dd><dt>תיבות דואר</dt><dd>${ls.mailsOk}/${ls.mails} תקינות</dd></dl>` : `<p class="muted">עדיין לא בוצע סנכרון. סנכרון אוטומטי רץ כל בוקר.</p>`}
+    ${sync && (sync.cards.some((c) => !c.ok) || sync.mails.some((m) => m.ok === false)) ? `<p class="notice warn">יש חשבונות עם שגיאה. ${btn("לפרטים", "accounts", "", "ghost small")}</p>` : ""}
+  </section>`;
+}
+
+function alerts() {
+  const rows = allRows();
+  const out = [];
+  for (const s of state.subs.filter((s) => (s.status === "requested" || s.status === "cancelled") && (s.cancelRequestedAt || s.cancelledAt))) {
+    const since = s.cancelledAt || s.cancelRequestedAt;
+    const after = E.chargesAfter(s, rows, E.addPeriod(since, "weekly"));
+    if (after.length) out.push(`<p class="notice bad"><b>${esc(s.name)}</b>: נמצא חיוב אחרי בקשת הביטול — ${after.map((t) => esc(t.date + " " + fmt(t.amount, t.currency))).join(", ")}</p>`);
+  }
+  return out.join("");
+}
+
+function home() {
+  const a = active();
+  const c = candidates();
+  const next = a.filter((s) => s.next && s.next >= today()).sort((x, y) => x.next.localeCompare(y.next));
+  return (
+    (!state.gh || !state.dataKey ? `<p class="notice warn">ההגדרה לא הושלמה. ${btn("להמשך הגדרה", "setup", "", "primary small")}</p>` : "") +
+    `<div class="hero"><div class="flex"><span class="grow">עלות חודשית משוערת</span>${btn("פירוט", "subs")}</div><strong>${esc(sum(a))}</strong>
+      <div class="stats"><span><b>${a.length}</b>במעקב</span><span><b>${c.length}</b>לבדיקה</span><span><b>${state.subs.filter((s) => s.status === "requested").length}</b>בתהליך ביטול</span></div></div>` +
+    alerts() +
+    (c.length ? `<section class="panel"><div class="flex"><h2 class="grow">זוהו ${c.length} מנויים אפשריים</h2>${btn("לבדיקה", "subs", "", "primary small")}</div><p class="muted">זיהוי אוטומטי אינו הוכחה למנוי פעיל — אשר או דחה כל אחד.</p></section>` : "") +
+    (state.gh && state.dataKey ? syncPanel() : "") +
+    `<section class="panel"><h2>חיובים קרובים</h2>${next.length ? subList(next.slice(0, 5)) : empty("אין חיובים מתוזמנים", "מועדי החיוב של מנויים מאושרים יופיעו כאן.")}</section>`
+  );
+}
+
+const filtered = () => state.subs.filter((s) => (filter === "all" || s.status === filter) && E.norm(s.name).includes(E.norm(search)));
+const cardLabel = (slot) => state.cards.find((c) => c.slot === Number(slot))?.label;
+
+function subList(items) {
+  if (!items.length) return empty("אין מנויים להצגה");
+  return items
+    .map(
+      (s) => `<div class="row"><div class="grow"><b>${esc(s.name)}</b><small>${esc(periods[s.period] || "")} · הבא: ${esc(dd(s.next) || "לא ידוע")}${s.card ? " · " + esc(cardLabel(s.card) || "כרטיס " + s.card) : ""}</small></div>
+      <span class="money">${esc(fmt(s.amount, s.currency))}</span>${tag(s)}
+      <div class="flex">${btn("פרטים", "edit", s.id, "ghost small")}${s.status === "cancelled" ? "" : btn(s.status === "requested" ? "מעקב ביטול" : "ביטול", "startcancel", s.id, "danger small")}</div></div>`,
+    )
+    .join("");
+}
+
+function candidateList() {
+  const c = candidates();
+  if (!c.length) return "";
+  window.__cands = c;
+  return `<section class="panel"><h2>לבדיקה (${c.length})</h2><p class="muted">זוהו מהכרטיסים ומהמיילים. אשר רק מה שאתה מזהה כמנוי.</p>${c
+    .map(
+      (x, i) => `<div class="row"><div class="grow"><b>${esc(x.name)}</b><small>${esc(x.source)} · ${esc(dd(x.evidence))} · ביטחון ${esc(x.confidence)}</small>${x.raw ? `<small dir="ltr">${esc(x.raw)}</small>` : ""}</div>
+      <span class="money">${esc(fmt(x.amount, x.currency))} / ${esc(periods[x.period])}</span>
+      <div class="flex">${btn("זה מנוי", "accept", i, "primary small")}${btn("לא מנוי", "dismiss", i, "ghost small")}</div></div>`,
+    )
+    .join("")}</section>`;
+}
+
+function subs() {
+  return (
+    candidateList() +
+    `<section class="panel"><div class="filters"><input id="search" placeholder="חיפוש…" value="${esc(search)}" aria-label="חיפוש"><select id="filter" aria-label="סינון"><option value="all">הכול</option>${Object.entries(statusLabel)
+      .filter(([k]) => k !== "candidate")
+      .map(([k, v]) => `<option value="${k}" ${filter === k ? "selected" : ""}>${v}</option>`)
+      .join("")}</select></div>
+      <div id="results">${subList(filtered())}</div><div class="flex">${btn("＋ מנוי ידני", "new", "", "secondary")}</div></section>`
+  );
+}
+
+function cardStatus(card) {
+  const r = sync?.cards.find((c) => c.slot === card.slot);
+  if (!r) return `<span class="tag">ממתין לסנכרון</span>`;
+  if (r.ok) return `<span class="tag ok">תקין</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.txns.length} חיובים ב-13 חודשים</small>`;
+  return `<span class="tag bad">שגיאה</span><small class="error">${esc(CARD_ERRORS[r.errorType] || "שגיאה: " + (r.errorMessage || r.errorType))}${r.skipped ? " (לא נוסה שוב)" : ""}</small>${r.txns?.length ? `<small>מוצגים נתונים קודמים${r.lastOkAt ? " מ-" + esc(when(r.lastOkAt)) : ""}</small>` : ""}`;
+}
+function mailStatus(m) {
+  const r = sync?.mails.find((x) => x.slot === m.slot);
+  if (!r) return `<span class="tag">ממתין לסנכרון</span>`;
+  if (r.ok !== false) return `<span class="tag ok">תקין</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.scanned} הודעות רלוונטיות · ${r.receipts.length} קבלות</small>`;
+  return `<span class="tag bad">שגיאה</span><small class="error">${esc(MAIL_ERRORS[r.error] || r.error)}</small>`;
+}
+function accounts() {
+  if (!state.gh || !state.dataKey) return `<p class="notice warn">קודם יש לחבר את המאגר הפרטי. ${btn("להגדרה", "setup", "", "primary small")}</p>`;
+  return (
+    `<section class="panel"><div class="flex"><h2 class="grow">כרטיסי אשראי</h2><span class="tag">${state.cards.length}/10</span></div>
+      <p class="muted">חיבור דרך אתר חברת האשראי עם הספרייה הפתוחה israeli-bank-scrapers. הפרטים נשמרים מוצפנים ב-GitHub Secrets בלבד — לא בטלפון ולא בקבצים.</p>
+      ${state.cards.map((c) => `<div class="row"><div class="grow"><b>${esc(c.label)}</b><small>${esc(COMPANIES[c.company]?.name || c.company)}${c.hint ? " · " + esc(c.hint) : ""}</small>${cardStatus(c)}</div><div class="flex">${btn("עדכון פרטים", "editcard", c.slot, "ghost small")}${btn("הסרה", "rmcard", c.slot, "danger small")}</div></div>`).join("") || empty("לא חוברו כרטיסים")}
+      ${state.cards.length < MAX_SLOTS ? btn("＋ חיבור כרטיס", "addcard", "", "primary") : ""}</section>` +
+    `<section class="panel"><div class="flex"><h2 class="grow">תיבות דואר</h2><span class="tag">${state.mails.length}/10</span></div>
+      <p class="muted">חיבור באמצעות סיסמת אפליקציה (לא הסיסמה הרגילה). משמש לזיהוי קבלות מנוי, לאיתור אישורי ביטול ולשליחת בקשות ביטול מהכתובת שלך.</p>
+      ${state.mails.map((m) => `<div class="row"><div class="grow"><b>${esc(m.address)}</b><small>${esc(MAIL_PROVIDERS[m.provider]?.name || "")}</small>${mailStatus(m)}</div><div class="flex">${btn("עדכון סיסמה", "editmail", m.slot, "ghost small")}${btn("הסרה", "rmmail", m.slot, "danger small")}</div></div>`).join("") || empty("לא חוברו תיבות")}
+      ${state.mails.length < MAX_SLOTS ? btn("＋ חיבור תיבת דואר", "addmail", "", "primary") : ""}</section>` +
+    syncPanel()
+  );
+}
+
+function cancelPage() {
+  const list = state.subs.filter((s) => s.status === "requested" || s.status === "cancelled");
+  const conf = allConfirmations();
+  const rows = allRows();
+  return (
+    alerts() +
+    `<section class="panel"><h2>מעקב ואימות ביטולים</h2>
+     <p class="muted">מנוי מסומן "בוטל" רק כשיש אישור. המערכת בודקת בכל סנכרון: האם הגיע מייל אישור ביטול, והאם עדיין יורד חיוב.</p>
+     ${list.length ? list.map((s) => {
+       const found = E.confirmationsFor(s, conf, s.cancelRequestedAt);
+       const after = s.cancelRequestedAt ? E.chargesAfter(s, rows, E.addPeriod(s.cancelRequestedAt, "weekly")) : [];
+       return `<div class="row"><div class="grow"><b>${esc(s.name)}</b> ${tag(s)}<small>${esc(s.cancellationNote || "")}</small>
+         ${found.length ? `<p class="notice ok">נמצא מייל שנראה כאישור ביטול: "${esc(found[0].subject)}" (${esc(found[0].date)})</p>` : ""}
+         ${after.length ? `<p class="notice bad">חיוב אחרי בקשת הביטול: ${after.map((t) => esc(t.date + " " + fmt(t.amount, t.currency))).join(", ")}</p>` : ""}
+         ${s.status === "requested" && sync && !after.length && !found.length ? `<small>אין עדיין אישור מהספק. נבדק שוב בכל סנכרון.</small>` : ""}
+         </div><div class="flex">${s.status === "requested" ? btn("המשך ביטול", "startcancel", s.id, "secondary small") + btn("סימון כבוטל", "markcancelled", s.id, "primary small") : btn("פרטים", "edit", s.id, "ghost small")}</div></div>`;
+     }).join("") : empty("אין ביטולים בתהליך", "בחר מנוי ולחץ ״ביטול״.")}</section>` +
+    `<section class="panel"><h2>בקשות שנשלחו</h2>${state.outbox.length ? state.outbox.slice(0, 20).map((o) => `<div class="row"><div class="grow"><b>${esc(o.service)}</b><small>${esc(when(o.at))} · אל ${esc(o.to)} · מ-${esc(mailLabel(o.slot))}</small>${o.result?.messageId ? `<small>Message-ID: ${esc(o.result.messageId)}</small>` : ""}</div><span class="tag ${o.status === "sent" ? "ok" : o.status === "failed" ? "bad" : "warn"}">${o.status === "sent" ? "נשלח ואומת" : o.status === "failed" ? "נכשל" : "בשליחה…"}</span></div>`).join("") : empty("לא נשלחו בקשות")}</section>` +
+    `<section class="panel"><h2>יומן פעילות</h2>${state.logs.slice(0, 40).map((x) => `<div class="row"><div class="grow"><b>${esc(x.name)}</b><small>${esc(x.action)}</small></div><small>${esc(when(x.time))}</small></div>`).join("") || empty("אין פעולות")}</section>`
+  );
+}
+
+function settings() {
+  return (
+    `<section class="panel"><h2>חיבור GitHub</h2>${state.gh ? `<dl class="kv"><dt>מאגר</dt><dd dir="ltr">${esc(state.gh.owner + "/" + state.gh.repo)}</dd><dt>ענף</dt><dd dir="ltr">${esc(state.gh.branch)}</dd></dl>` : `<p>לא מחובר</p>`}
+      <div class="flex">${btn(state.gh ? "החלפת טוקן / מאגר" : "חיבור", "connect")}${state.gh && state.dataKey ? btn("החלפת מפתח הצפנה", "rotatekey", "", "ghost") : ""}</div></section>` +
+    `<section class="panel"><h2>פרטים אישיים לבקשות ביטול</h2><p class="muted">יופיעו בגוף מייל הביטול כדי שהספק יזהה אותך.</p>${btn("עריכה", "profile", "", "ghost")}</section>` +
+    `<section class="panel"><h2>פרטיות</h2><p>הנתונים בטלפון מוצפנים בסיסמת הכספת. הכספת ננעלת אוטומטית אחרי 10 דקות ללא פעילות. נתוני הסנכרון נשמרים במאגר הפרטי רק כקובץ מוצפן.</p>
+      <div class="flex">${btn("נעילה עכשיו", "lock", "", "primary")}${btn("גיבוי מנויים (ללא סודות)", "export", "", "ghost")}${btn("ייבוא מהגרסה הקודמת", "import", "", "ghost")}</div></section>` +
+    `<section class="panel"><h2>מחיקה</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-GitHub", "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
+    `<p class="muted">Subvault 3.0 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
+  );
+}
+
+// ------------------------------------------------------------------ dialogs
+function connectDialog() {
+  const g = state.gh || {};
+  open(
+    "חיבור המאגר הפרטי",
+    `<p class="notice">צור טוקן ב-GitHub: Settings → Developer settings → Fine-grained tokens. Repository access: <b>רק המאגר הפרטי</b>. הרשאות: Actions – Read and write · Secrets – Read and write · Contents – Read-only.</p>
+     <a class="btn ghost" href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">יצירת טוקן ב-GitHub</a>
+     <label for="owner">שם המשתמש ב-GitHub</label><input id="owner" name="owner" dir="ltr" required autocapitalize="off" spellcheck="false" value="${esc(g.owner)}">
+     <label for="repo">שם המאגר הפרטי</label><input id="repo" name="repo" dir="ltr" required autocapitalize="off" spellcheck="false" value="${esc(g.repo || "subvault-data")}">
+     <label for="token">טוקן (github_pat_…)</label><input id="token" name="token" type="password" dir="ltr" required autocomplete="off" spellcheck="false">`,
+    submitBtn("בדיקה וחיבור"),
+    async (d) => {
+      const cfg = { owner: d.get("owner").trim(), repo: d.get("repo").trim(), token: d.get("token").trim() };
+      if (!/^[A-Za-z0-9-]{1,39}$/.test(cfg.owner) || !/^[A-Za-z0-9._-]{1,100}$/.test(cfg.repo)) throw new Error("שם משתמש או מאגר לא תקין");
+      const c = client(cfg);
+      $("#formError").textContent = "בודק…";
+      const info = await c.repoInfo();
+      if (!info.private) throw new Error("המאגר ציבורי! הסנכרון חייב לרוץ במאגר פרטי. שנה אותו ל-Private ב-Settings של המאגר.");
+      const wf = await c.workflows();
+      const names = wf.map((w) => w.path);
+      for (const f of ["sync.yml", "cancel.yml"])
+        if (!names.includes(".github/workflows/" + f)) throw new Error(`הקובץ .github/workflows/${f} חסר במאגר. העלה את קבצי הסנכרון לפי המדריך.`);
+      const secrets = await c.secretNames(); // proves Secrets permission
+      state.gh = { ...cfg, branch: info.default_branch || "main" };
+      if (!state.dataKey || !secrets.includes("SV_DATA_KEY")) {
+        const k = vault.newDataKey();
+        await c.putSecret("SV_DATA_KEY", k);
+        state.dataKey = k;
+        log("GitHub", "נוצר מפתח הצפנה לנתוני הסנכרון");
+      }
+      // reconcile slots with what actually exists in GitHub
+      state.cards = state.cards.filter((x) => secrets.includes("SV_CARD_" + x.slot));
+      state.mails = state.mails.filter((x) => secrets.includes("SV_MAIL_" + x.slot));
+      log("GitHub", "המאגר חובר ואומת");
+      close();
+      page = "accounts";
+      await save();
+      loadData();
+      toast("המאגר חובר ואומת");
+    },
+  );
+}
+
+function cardDialog(slot) {
+  const existing = state.cards.find((c) => c.slot === slot);
+  const company = existing?.company || "isracard";
+  const fieldsFor = (co) =>
+    COMPANIES[co].fields.map((f) => `<label for="f_${f}">${FIELD[f][0]}</label><input id="f_${f}" name="${f}" type="${FIELD[f][1]}" required autocomplete="off" dir="ltr" ${FIELD[f][2]}>`).join("");
+  open(
+    existing ? "עדכון פרטי כרטיס" : "חיבור כרטיס אשראי",
+    `<p class="notice">הפרטים מוצפנים בטלפון במפתח הציבורי של המאגר ונשלחים ישירות ל-GitHub Secrets. אי אפשר לקרוא אותם בחזרה — גם לא מהאפליקציה.</p>
+     <label for="company">חברת האשראי</label><select id="company" name="company" ${existing ? "disabled" : ""}>${Object.entries(COMPANIES).map(([k, v]) => `<option value="${k}" ${k === company ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>
+     <div id="cfields">${fieldsFor(company)}</div>
+     <label for="label">כינוי (לתצוגה)</label><input id="label" name="label" required maxlength="40" value="${esc(existing?.label || "")}" placeholder="למשל: ישראכרט פרטי">
+     <p class="muted">אם החברה דורשת קוד חד-פעמי (SMS) בכל כניסה, הסנכרון האוטומטי לא יצליח והאפליקציה תציג זאת.</p>`,
+    submitBtn(existing ? "עדכון" : "חיבור"),
+    async (d) => {
+      const co = existing?.company || d.get("company");
+      const secret = { company: co, label: d.get("label").trim() };
+      for (const f of COMPANIES[co].fields) secret[f] = String(d.get(f) || "").trim();
+      if (secret.id && !validId(secret.id)) throw new Error("מספר תעודת זהות לא תקין");
+      if (secret.card6Digits && !/^\d{6}$/.test(secret.card6Digits)) throw new Error("נדרשות 6 ספרות");
+      const s = existing ? existing.slot : freeSlot(state.cards);
+      if (!s) throw new Error("הגעת למגבלה של 10 כרטיסים");
+      await gh().putSecret("SV_CARD_" + s, JSON.stringify(secret));
+      const names = await gh().secretNames();
+      if (!names.includes("SV_CARD_" + s)) throw new Error("GitHub לא אישר את שמירת הסוד");
+      const hint = secret.card6Digits ? "•••• " + secret.card6Digits.slice(-4) : secret.username ? secret.username.slice(0, 2) + "•••" : "ת.ז. •••" + (secret.id || "").slice(-3);
+      const meta = { slot: s, company: co, label: secret.label, hint, addedAt: new Date().toISOString() };
+      state.cards = [...state.cards.filter((c) => c.slot !== s), meta].sort((a, b) => a.slot - b.slot);
+      log(meta.label, existing ? "פרטי כרטיס עודכנו" : "כרטיס חובר");
+      close();
+      await save();
+      toast("נשמר. הנתונים יופיעו אחרי הסנכרון הבא");
+    },
+  );
+  $("#company").onchange = (e) => ($("#cfields").innerHTML = fieldsFor(e.target.value));
+}
+
+function mailDialog(slot) {
+  const existing = state.mails.find((m) => m.slot === slot);
+  const prov = existing?.provider || "gmail";
+  open(
+    existing ? "עדכון סיסמת אפליקציה" : "חיבור תיבת דואר",
+    `<label for="provider">ספק</label><select id="provider" name="provider" ${existing ? "disabled" : ""}>${Object.entries(MAIL_PROVIDERS).map(([k, v]) => `<option value="${k}" ${k === prov ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>
+     <p class="notice" id="mailhelp"></p>
+     <label for="address">כתובת המייל</label><input id="address" name="address" type="email" dir="ltr" required autocomplete="email" value="${esc(existing?.address || "")}" ${existing ? "readonly" : ""}>
+     <label for="appPassword">סיסמת אפליקציה</label><input id="appPassword" name="appPassword" type="password" dir="ltr" required minlength="8" autocomplete="off" spellcheck="false">
+     <div id="custom" hidden><label for="imapHost">שרת IMAP</label><input id="imapHost" name="imapHost" dir="ltr" placeholder="imap.example.com"><label for="smtpHost">שרת SMTP</label><input id="smtpHost" name="smtpHost" dir="ltr" placeholder="smtp.example.com"><label for="smtpPort">פורט SMTP</label><input id="smtpPort" name="smtpPort" inputmode="numeric" value="465"></div>`,
+    submitBtn(existing ? "עדכון" : "חיבור"),
+    async (d) => {
+      const provider = existing?.provider || d.get("provider");
+      const secret = { provider, address: (existing?.address || d.get("address")).trim().toLowerCase(), appPassword: String(d.get("appPassword")).replace(/\s/g, ""), label: (existing?.address || d.get("address")).trim() };
+      if (provider === "other") {
+        Object.assign(secret, { imapHost: d.get("imapHost").trim(), smtpHost: d.get("smtpHost").trim(), smtpPort: Number(d.get("smtpPort")) || 465 });
+        if (!secret.imapHost || !secret.smtpHost) throw new Error("נדרשים שרתי IMAP ו-SMTP");
+      }
+      if (!existing && state.mails.some((m) => m.address === secret.address)) throw new Error("הכתובת כבר מחוברת");
+      const s = existing ? existing.slot : freeSlot(state.mails);
+      if (!s) throw new Error("הגעת למגבלה של 10 תיבות");
+      await gh().putSecret("SV_MAIL_" + s, JSON.stringify(secret));
+      if (!(await gh().secretNames()).includes("SV_MAIL_" + s)) throw new Error("GitHub לא אישר את שמירת הסוד");
+      state.mails = [...state.mails.filter((m) => m.slot !== s), { slot: s, address: secret.address, label: secret.label, provider, addedAt: new Date().toISOString() }].sort((a, b) => a.slot - b.slot);
+      log(secret.address, existing ? "סיסמת אפליקציה עודכנה" : "תיבת דואר חוברה");
+      close();
+      await save();
+      toast("נשמר. התיבה תיבדק בסנכרון הבא");
+    },
+  );
+  const help = () => {
+    const p = $("#provider").value;
+    $("#custom").hidden = p !== "other";
+    $("#mailhelp").innerHTML =
+      p === "gmail"
+        ? `ב-Gmail: הפעל אימות דו-שלבי, ואז צור סיסמת אפליקציה (16 אותיות). <a href="${MAIL_PROVIDERS.gmail.help}" target="_blank" rel="noopener">יצירת סיסמת אפליקציה</a>`
+        : p === "other"
+          ? "נדרשים שרת IMAP (פורט 993, TLS) ושרת SMTP. Outlook/Hotmail אינם תומכים יותר בסיסמת אפליקציה ל-IMAP."
+          : `צור סיסמת אפליקציה בהגדרות האבטחה של החשבון. <a href="${MAIL_PROVIDERS[p].help}" target="_blank" rel="noopener">הגדרות אבטחה</a>`;
+  };
+  $("#provider").onchange = help;
+  help();
+}
+
+function editDialog(s) {
+  const opt = (list, cur, lab) => `<option value="">ללא</option>` + list.map((x) => `<option value="${x.slot}" ${Number(cur) === x.slot ? "selected" : ""}>${esc(lab(x))}</option>`).join("");
+  open(
+    s ? "פרטי מנוי" : "מנוי חדש",
+    `<label for="name">שם הספק</label><input id="name" name="name" required maxlength="100" value="${esc(s?.name)}">
+     <div class="flex"><div class="grow"><label for="amount">סכום לחיוב</label><input id="amount" name="amount" type="number" min="0.01" step="0.01" required value="${esc(s?.amount)}"></div>
+     <div class="grow"><label for="currency">מטבע</label><select id="currency" name="currency">${E.currencies.map((c) => `<option ${c === (s?.currency || "ILS") ? "selected" : ""}>${c}</option>`).join("")}</select></div></div>
+     <div class="flex"><div class="grow"><label for="period">תדירות</label><select id="period" name="period">${Object.entries(periods).map(([k, v]) => `<option value="${k}" ${k === (s?.period || "monthly") ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+     <div class="grow"><label for="next">חיוב הבא</label><input id="next" name="next" type="date" value="${esc(s?.next)}"></div></div>
+     <label for="card">כרטיס</label><select id="card" name="card">${opt(state.cards, s?.card, (x) => x.label)}</select>
+     <label for="url">קישור רשמי לביטול (https)</label><input id="url" name="url" type="url" dir="ltr" value="${esc(s?.url)}" placeholder="https://">
+     <label for="email">כתובת רשמית של הספק לבקשות ביטול</label><input id="email" name="email" type="email" dir="ltr" value="${esc(s?.email)}">
+     ${s?.evidence ? `<p class="notice">${esc(s.source || "")} · ${esc(s.evidence)}</p>` : ""}`,
+    (s ? `<button type="button" class="danger" data-action="delete" data-id="${esc(s.id)}">מחיקת רשומה</button>` : "") + submitBtn("שמירה"),
+    async (d) => {
+      const url = String(d.get("url")).trim();
+      if (url && !/^https:\/\//i.test(url)) throw new Error("קישור חייב להתחיל ב-https://");
+      const vals = {
+        name: String(d.get("name")).trim(),
+        key: E.merchantKey(String(d.get("name"))),
+        amount: Number(d.get("amount")),
+        currency: d.get("currency"),
+        period: d.get("period"),
+        next: d.get("next"),
+        card: Number(d.get("card")) || null,
+        url,
+        email: String(d.get("email")).trim(),
+      };
+      if (!vals.name || !(vals.amount > 0)) throw new Error("שם וסכום חיוביים נדרשים");
+      if (s) {
+        Object.assign(s, vals);
+        log(s.name, "פרטים עודכנו");
+      } else {
+        state.subs.unshift({ ...vals, id: uid(), status: "active", source: "ידני" });
+        log(vals.name, "מנוי נוסף ידנית");
+      }
+      close();
+      await save();
+    },
+  );
+}
+
+function cancelDialog(s) {
+  const link = cancelLink(s);
+  const mails = state.mails;
+  open(
+    "ביטול מנוי · " + s.name,
+    `<p class="notice">שתי דרכים לביטול בפועל. מחיקה מהרשימה <b>אינה</b> מבטלת חיוב.</p>
+     <h3>1. דרך הספק</h3>${link ? `<a class="btn secondary" href="${esc(link)}" target="_blank" rel="noopener noreferrer">פתיחת עמוד הביטול של הספק</a>` : `<p class="muted">אין קישור ידוע. אפשר להוסיף קישור רשמי בפרטי המנוי.</p>`}
+     ${btn("ביטלתי באתר הספק", "manualcancel", s.id, "ghost small")}
+     <h3>2. בקשת ביטול בכתב מהמייל שלך</h3>
+     ${mails.length
+       ? `<p class="muted">נשלחת מהתיבה שלך דרך GitHub Actions, עם הפניה לסעיף 13ד לחוק הגנת הצרכן. ההצלחה מוצגת רק אחרי ששרת הדואר מאשר קבלה.</p>
+       <label for="slot">לשלוח מתיבה</label><select id="slot" name="slot">${mails.map((m) => `<option value="${m.slot}" ${s.mail === m.slot ? "selected" : ""}>${esc(m.address)}</option>`).join("")}</select>
+       <label for="to">כתובת רשמית של הספק לביטולים</label><input id="to" name="to" type="email" dir="ltr" required value="${esc(s.email)}">
+       <small>חובה לוודא את הכתובת באתר הספק (עמוד "צור קשר" או תנאי השימוש). Subvault לא מנחש כתובות.</small>
+       <label for="cname">שמך המלא (יופיע בבקשה)</label><input id="cname" name="name" maxlength="80" value="${esc(state.profile.name)}">
+       <label for="account">מספר לקוח / חשבון אצל הספק (רשות)</label><input id="account" name="account" maxlength="80" dir="ltr">
+       <label class="check"><input type="checkbox" name="confirm" required> אני מאשר לשלוח עכשיו בקשת ביטול בשמי לכתובת שהזנתי</label>`
+       : `<p class="notice warn">כדי לשלוח בקשת ביטול במייל, חבר קודם תיבת דואר. ${btn("חיבור תיבה", "addmail", "", "ghost small")}</p>`}`,
+    mails.length ? submitBtn("שליחת בקשת ביטול") : "",
+    async (d) => {
+      const to = String(d.get("to")).trim();
+      if (!/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(to)) throw new Error("כתובת לא תקינה");
+      if (state.outbox.some((o) => o.subId === s.id && o.status === "dispatched")) throw new Error("כבר נשלחת בקשה למנוי הזה. המתן לתוצאה.");
+      if (d.get("name")) state.profile.name = String(d.get("name")).trim();
+      await dispatchCancel(s, { slot: Number(d.get("slot")), to, name: d.get("name"), account: d.get("account") });
+      close();
+      go("cancel");
+      toast("הבקשה הופעלה — ממתין לאישור שרת הדואר");
+    },
+  );
+}
+
+function markCancelledDialog(s) {
+  const found = E.confirmationsFor(s, allConfirmations(), s.cancelRequestedAt);
+  open(
+    "סימון כבוטל",
+    `<label for="note">אסמכתה (מספר פנייה, אישור במייל וכו')</label><textarea id="note" name="note" required>${esc(found[0] ? `מייל אישור: "${found[0].subject}" מ-${found[0].from} (${found[0].date})` : s.cancellationNote || "")}</textarea>
+     <label class="check"><input type="checkbox" name="ok" required> קיבלתי אישור אמיתי שהמנוי בוטל</label>`,
+    submitBtn("סימון כבוטל"),
+    async (d) => {
+      s.status = "cancelled";
+      s.cancelledAt = today();
+      s.cancellationNote = String(d.get("note")).trim();
+      log(s.name, "סומן כבוטל: " + s.cancellationNote.slice(0, 80));
+      close();
+      await save();
+    },
+  );
+}
+
+// ------------------------------------------------------------------ actions
+document.addEventListener("click", async (e) => {
+  const nav = e.target.closest("#nav [data-page]");
+  if (nav && state) return go(nav.dataset.page);
+  const b = e.target.closest("[data-action]");
+  if (!b) return;
+  const a = b.dataset.action, id = b.dataset.id;
+  const sub = state?.subs.find((x) => x.id === id);
+  try {
+    switch (a) {
+      case "forgot":
+        open("שכחתי סיסמה", `<p>אין דרך לשחזר את הכספת. אפשר למחוק אותה ולהתחיל מחדש: הכרטיסים והתיבות נשארים ב-GitHub, והמנויים שזוהו יחזרו בסנכרון הבא. מנויים שהוספת ידנית יימחקו.</p><label class="check"><input type="checkbox" required> מחק את הכספת מהמכשיר</label>`, submitBtn("מחיקה והתחלה מחדש"), () => { vault.wipe(); close(); showLock(); }, { locked: false });
+        break;
+      case "setup": case "home": case "subs": case "accounts": case "cancel": case "settings":
+        go(a);
+        break;
+      case "connect": connectDialog(); break;
+      case "sync": close(); syncNow(); break;
+      case "lock": relock(); break;
+      case "addcard": cardDialog(null); break;
+      case "editcard": cardDialog(Number(id)); break;
+      case "addmail": close(); mailDialog(null); break;
+      case "editmail": mailDialog(Number(id)); break;
+      case "rmcard": case "rmmail": {
+        const isCard = a === "rmcard", slot = Number(id);
+        const list = isCard ? state.cards : state.mails;
+        const item = list.find((x) => x.slot === slot);
+        if (!confirm(`להסיר את ${item.label || item.address}? הסוד יימחק מ-GitHub.`)) return;
+        await gh().deleteSecret((isCard ? "SV_CARD_" : "SV_MAIL_") + slot);
+        if (isCard) state.cards = state.cards.filter((x) => x.slot !== slot);
+        else state.mails = state.mails.filter((x) => x.slot !== slot);
+        log(item.label || item.address, "הוסר והסוד נמחק מ-GitHub");
+        await save();
+        break;
+      }
+      case "new": editDialog(null); break;
+      case "edit": if (sub) editDialog(sub); break;
+      case "delete":
+        if (sub && confirm("למחוק את הרשומה בלבד? זה לא מבטל את השירות.")) {
+          state.subs = state.subs.filter((x) => x.id !== sub.id);
+          log(sub.name, "רשומה נמחקה");
+          close();
+          await save();
+        }
+        break;
+      case "accept": case "dismiss": {
+        const c = (window.__cands || [])[Number(id)];
+        if (!c) return;
+        if (a === "accept") {
+          const { card, mail, raw, ...rest } = c;
+          state.subs.unshift({ ...rest, id: uid(), status: "active", card: card || null, mail: mail || null, email: "" });
+          log(c.name, "אושר כמנוי");
+        } else {
+          state.dismissed.push(candKey(c));
+          log(c.name, "סומן כלא-מנוי");
+        }
+        await save();
+        break;
+      }
+      case "startcancel": if (sub) cancelDialog(sub); break;
+      case "manualcancel":
+        if (sub) {
+          sub.prevStatus = sub.status;
+          sub.status = "requested";
+          sub.cancelRequestedAt = today();
+          sub.cancellationNote = "בוצע ביטול באתר הספק " + today() + " · ממתין לאימות (אין חיוב חדש / מייל אישור)";
+          log(sub.name, "ביטול באתר הספק דווח");
+          close();
+          await save();
+          go("cancel");
+        }
+        break;
+      case "markcancelled": if (sub) markCancelledDialog(sub); break;
+      case "profile":
+        open("פרטים לבקשות ביטול", `<label for="pname">שם מלא</label><input id="pname" name="name" maxlength="80" value="${esc(state.profile.name)}">`, submitBtn("שמירה"), async (d) => { state.profile.name = String(d.get("name")).trim(); close(); await save(); });
+        break;
+      case "rotatekey":
+        if (!confirm("ליצור מפתח הצפנה חדש? הנתונים הקיימים יוחלפו בסנכרון הבא.")) return;
+        {
+          const k = vault.newDataKey();
+          await gh().putSecret("SV_DATA_KEY", k);
+          state.dataKey = k;
+          sync = null;
+          log("GitHub", "מפתח הצפנה הוחלף");
+          await save();
+          syncNow();
+        }
+        break;
+      case "export": {
+        const data = JSON.stringify({ app: "subvault", v: 3, exportedAt: new Date().toISOString(), subs: state.subs, logs: state.logs }, null, 2);
+        const url = URL.createObjectURL(new Blob([data], { type: "application/json" }));
+        const l = document.createElement("a");
+        l.href = url;
+        l.download = "subvault-subscriptions.json";
+        l.click();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        break;
+      }
+      case "import":
+        open("ייבוא מנויים מגרסה קודמת", `<p>הדבק את תוכן קובץ הגיבוי (subvault-backup.json) מהגרסה הקודמת.</p><textarea name="json" required dir="ltr"></textarea>`, submitBtn("ייבוא"), async (d) => {
+          let v;
+          try { v = JSON.parse(d.get("json")); } catch { throw new Error("JSON לא תקין"); }
+          if (!Array.isArray(v.subs)) throw new Error("לא נמצאה רשימת מנויים");
+          let n = 0;
+          for (const s of v.subs) {
+            if (!s || typeof s.name !== "string" || !(Number(s.amount) > 0) || !periods[s.period]) continue;
+            state.subs.push({ id: uid(), name: s.name.slice(0, 100), key: E.merchantKey(s.name), amount: Number(s.amount), currency: E.currencies.includes(s.currency) ? s.currency : "ILS", period: s.period, next: /^\d{4}-\d{2}-\d{2}$/.test(s.next || "") ? s.next : "", status: statusLabel[s.status] ? s.status : "active", url: /^https:\/\//.test(s.url || "") ? s.url : "", email: typeof s.email === "string" ? s.email : "", source: "ייבוא", cancellationNote: typeof s.cancellationNote === "string" ? s.cancellationNote : "" });
+            n++;
+          }
+          log("ייבוא", n + " מנויים יובאו");
+          close();
+          await save();
+          toast(n + " מנויים יובאו");
+        });
+        break;
+      case "wipesecrets":
+        if (!confirm("למחוק מ-GitHub את כל פרטי הכרטיסים, התיבות ומפתח ההצפנה?")) return;
+        for (let i = 1; i <= MAX_SLOTS; i++) {
+          await gh().deleteSecret("SV_CARD_" + i);
+          await gh().deleteSecret("SV_MAIL_" + i);
+        }
+        await gh().deleteSecret("SV_DATA_KEY");
+        state.cards = [];
+        state.mails = [];
+        state.dataKey = null;
+        sync = null;
+        log("GitHub", "כל הסודות נמחקו");
+        await save();
+        toast("כל הסודות נמחקו מ-GitHub");
+        break;
+      case "wipe":
+        if (confirm("למחוק את הכספת מהמכשיר? פעולה בלתי הפיכה.")) {
+          vault.wipe();
+          showLock();
+        }
+        break;
+    }
+  } catch (err) {
+    toast((err.message || "הפעולה נכשלה") + (err.hint ? " — " + err.hint : ""));
+  }
+});
+
+// ------------------------------------------------------------------ boot
+if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});
+showLock();
