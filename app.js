@@ -705,18 +705,16 @@ function pickSource() {
 
 function pickCard(bank) {
   const B = COMPANIES[bank];
-  const likely = B ? B.cards : CARD_COS;
-  const others = CARD_COS.filter((c) => !likely.includes(c));
+  const main = ["visaCal", "isracard", "max", "amex"];
+  const others = CARD_COS.filter((c) => !main.includes(c));
   const opt = (k) => `<button type="button" class="secondary choice" data-action="pickco" data-id="${k}"><b>${esc(COMPANIES[k].name)}</b>${COMPANIES[k].site ? `<small dir="ltr">${COMPANIES[k].site}</small>` : ""}</button>`;
   open(
     "חיבור חשבון · שלב 2" + (B ? " · " + B.name : ""),
-    (B
-      ? `<h3>חשבון הבנק</h3><div class="choices"><button type="button" class="secondary choice" data-action="pickco" data-id="${bank}"><b>חשבון העו״ש ב${esc(B.name)}</b><small>הוראות קבע וחיובים ישירים</small></button></div>
-         <h3>כרטיסי אשראי</h3><p class="muted">הכרטיסים של ${esc(B.name)} מנוהלים בדרך כלל ע״י:</p>`
-      : `<h3>חברות כרטיסי אשראי</h3>`) +
-      `<div class="choices">${likely.map(opt).join("")}</div>` +
-      (B && others.length ? `<details><summary>חברה אחרת</summary><div class="choices">${others.map(opt).join("")}</div></details>` : "") +
-      `<p class="muted">לא בטוח? שם החברה מופיע על גב הכרטיס, בהודעות ה-SMS על עסקאות, ובאפליקציה שבה אתה רואה את פירוט החיובים.</p>`,
+    (B ? `<h3>חשבון הבנק</h3><div class="choices"><button type="button" class="secondary choice" data-action="pickco" data-id="${bank}"><b>חשבון העו״ש ב${esc(B.name)}</b><small>הוראות קבע וחיובים ישירים</small></button></div>` : "") +
+      `<h3>כרטיס אשראי · איזו חברה כתובה על הכרטיס?</h3>
+       <p class="notice">Visa או Mastercard הם רק סוג הכרטיס. חפש את <b>שם החברה</b>: כאל, ישראכרט, MAX או אמריקן אקספרס. הוא מופיע על הכרטיס, בהודעות ה-SMS על עסקאות ובאפליקציה שבה אתה רואה את החיובים.</p>
+       <div class="choices">${main.map(opt).join("")}</div>
+       <details><summary>כרטיסי ארגונים (ביחד בשבילך, בהצדעה)</summary><div class="choices">${others.map(opt).join("")}</div></details>`,
     btn("חזרה", "addcard", "", "ghost"),
   );
 }
