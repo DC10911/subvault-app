@@ -1,7 +1,8 @@
 // Subvault phone app — private subscription manager.
-// Data flow: phone (encrypted vault) ⇄ GitHub REST API ⇄ private repo (Actions secrets + encrypted results).
+// Data flow: phone (encrypted vault) ⇄ GitLab (or GitHub) REST API ⇄ private repo (CI secrets + encrypted results).
 import * as vault from "./vault.js";
 import { client } from "./gh.js";
+import { glClient, bootstrap } from "./gl.js";
 
 const E = window.Engine;
 const $ = (s, r = document) => r.querySelector(s);
@@ -75,14 +76,14 @@ const CARD_ERRORS = {
   INVALID_PASSWORD: "פרטי ההתחברות נדחו. הסנכרון לכרטיס הזה הושהה כדי לא לנעול את החשבון באתר החברה — עדכן פרטים.",
   CHANGE_PASSWORD: "חברת האשראי דורשת להחליף סיסמה. החלף אותה באתר/באפליקציה של החברה ועדכן כאן.",
   ACCOUNT_BLOCKED: "החשבון באתר החברה חסום. פנה לחברה, ואחר כך עדכן פרטים כאן.",
-  TIMEOUT: "אתר החברה לא הגיב בזמן. ננסה שוב בסנכרון הבא. אם זה חוזר — ייתכן שהאתר חוסם גישה משרתי GitHub.",
+  TIMEOUT: "אתר החברה לא הגיב בזמן. ננסה שוב בסנכרון הבא. אם זה חוזר — ייתכן שהאתר חוסם גישה משרתים בחו״ל.",
   TWO_FACTOR_RETRIEVER_MISSING: "החברה דרשה קוד חד-פעמי (OTP). סנכרון אוטומטי אינו אפשרי לכרטיס הזה כרגע.",
-  INVALID_SECRET: "הסוד השמור ב-GitHub פגום. הסר את הכרטיס והוסף אותו מחדש.",
+  INVALID_SECRET: "הסוד השמור במאגר פגום. הסר את הכרטיס והוסף אותו מחדש.",
 };
 const MAIL_ERRORS = {
   AUTH: "הסיסמה נדחתה. ודא שזו סיסמת אפליקציה (לא הסיסמה הרגילה) ושגישת IMAP פעילה.",
   CONNECT: "לא ניתן להתחבר לשרת הדואר. ננסה שוב בסנכרון הבא.",
-  INVALID_SECRET: "הסוד השמור ב-GitHub פגום. הסר את התיבה והוסף אותה מחדש.",
+  INVALID_SECRET: "הסוד השמור במאגר פגום. הסר את התיבה והוסף אותה מחדש.",
 };
 const CANCEL_LINKS = [
   [/google play/, "https://play.google.com/store/account/subscriptions"],
@@ -118,7 +119,9 @@ const active = () => state.subs.filter((s) => s.status === "active" || s.status 
 const btn = (label, action, id = "", cls = "secondary") => `<button type="button" class="${cls}" data-action="${action}" data-id="${esc(id)}">${esc(label)}</button>`;
 const tag = (s) => `<span class="tag ${statusTag[s.status] || ""}">${esc(statusLabel[s.status] || s.status)}</span>`;
 const empty = (t, d = "") => `<div class="empty"><b>${esc(t)}</b>${d ? `<p>${esc(d)}</p>` : ""}</div>`;
-const gh = () => client(state.gh);
+const isGL = () => state?.gh?.provider === "gitlab";
+const gh = () => (isGL() ? glClient(state.gh) : client(state.gh));
+const SVC = () => (isGL() ? "GitLab" : "GitHub");
 
 function toast(t) {
   const el = $("#toast");
@@ -303,7 +306,7 @@ function candidates() {
   });
 }
 
-// ------------------------------------------------------------------ GitHub Actions: sync
+// ------------------------------------------------------------------ cloud runs (GitLab CI / GitHub Actions): sync
 async function syncNow() {
   if (running.sync) {
     running.again = true; // re-check after the current run, so a just-added account is included
@@ -313,12 +316,12 @@ async function syncNow() {
   running.sync = { status: "dispatching", url: "" };
   render();
   try {
-    await gh().dispatch("sync.yml", state.gh.branch);
+    const started = await gh().dispatch("sync.yml", state.gh.branch);
     log("סנכרון", "הופעל ידנית");
-    const run = await waitForRun("sync.yml", t0, (r) => true, (s) => {
+    const run = await waitForRun("sync.yml", t0, (r) => !started?.id || r.id === started.id, (s) => {
       running.sync = s;
       render();
-    });
+    }, started?.id);
     if (run.conclusion === "success") {
       await loadData();
       toast("הסנכרון הסתיים");
@@ -326,8 +329,10 @@ async function syncNow() {
       toast("ריצת הסנכרון נכשלה — פרטים בעמוד הבית");
       syncError =
         run.conclusion === "startup_failure"
-          ? "GitHub לא הפעיל את הבדיקה כי חשבון ה-GitHub שלך חסום בגלל בעיית חיוב. הפרטים שלך נשמרו, אבל אי אפשר לאמת אותם עד שהחסימה תוסר: github.com/settings/billing"
-          : `ריצת הסנכרון הסתיימה ב-${run.conclusion}. אפשר לראות את היומן ב-GitHub.`;
+          ? "GitHub לא הפעיל את הבדיקה כי חשבון ה-GitHub שלך חסום בגלל בעיית חיוב. עבור ל-GitLab בהגדרות → החלפת חיבור."
+          : isGL()
+            ? "ריצת הסנכרון ב-GitLab נכשלה. אם זו הריצה הראשונה, ודא שהשלמת אימות זהות ב-GitLab (gitlab.com/-/identity_verification). אחרת פתח את יומן הריצה."
+            : `ריצת הסנכרון הסתיימה ב-${run.conclusion}. אפשר לראות את היומן ב-GitHub.`;
       state.lastRunUrl = run.html_url;
     }
   } catch (e) {
@@ -344,28 +349,30 @@ async function syncNow() {
 }
 
 /** Polls workflow runs created after t0 until one matches and completes (max 40 min). */
-async function waitForRun(file, t0, match, onStatus) {
+async function waitForRun(file, t0, match, onStatus, runId = null) {
   const deadline = t0 + 40 * 60 * 1000;
   let run = null;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, run ? 10000 : 4000));
     if (!state) throw new Error("locked");
-    const runs = await gh().runs(file, 15);
-    run = runs.find((r) => Date.parse(r.created_at) >= t0 - 90000 && r.event === "workflow_dispatch" && match(r)) || null;
+    // GitLab returns the new pipeline on dispatch, so it is polled directly by id
+    const runs = runId && isGL() ? [await gh().run(runId)] : await gh().runs(file, 15);
+    run = runs.find((r) => (runId ? r.id === runId : Date.parse(r.created_at) >= t0 - 90000 && r.event === "workflow_dispatch" && match(r))) || null;
     if (run) {
       onStatus?.({ status: run.status, url: run.html_url });
       if (run.status === "completed") return run;
     }
   }
-  throw new Error("הריצה לא הסתיימה בזמן. בדוק את לשונית Actions במאגר.");
+  throw new Error(`הריצה לא הסתיימה בזמן. בדוק את דף הריצות במאגר ב-${SVC()}.`);
 }
 
-// ------------------------------------------------------------------ GitHub Actions: cancel
+// ------------------------------------------------------------------ cloud runs: cancel
 async function dispatchCancel(sub, { slot, to, name, account }) {
   const ref = uid();
   const t0 = Date.now();
   const entry = { ref, subId: sub.id, slot, to, service: sub.name, at: new Date().toISOString(), status: "dispatched" };
-  await gh().dispatch("cancel.yml", state.gh.branch, { ref, slot: String(slot), to, service: sub.name.slice(0, 100), name: name || "", account: account || "" });
+  const started = await gh().dispatch("cancel.yml", state.gh.branch, { ref, slot: String(slot), to, service: sub.name.slice(0, 100), name: name || "", account: account || "" });
+  if (started?.id) entry.runId = started.id;
   state.outbox.unshift(entry);
   sub.prevStatus = sub.status;
   sub.status = "requested";
@@ -391,8 +398,8 @@ async function watchCancel(entry, t0 = Date.parse(entry.at)) {
         applyCancelResult(entry, res);
         return;
       }
-      const runs = await gh().runs("cancel.yml", 10).catch(() => []);
-      const run = runs.find((r) => r.display_title === "cancel " + entry.ref);
+      const runs = entry.runId && isGL() ? [await gh().run(entry.runId).catch(() => null)].filter(Boolean) : await gh().runs("cancel.yml", 10).catch(() => []);
+      const run = runs.find((r) => (entry.runId && r.id === entry.runId) || r.display_title === "cancel " + entry.ref);
       if (run && run.status === "completed" && run.conclusion !== "success") {
         // the job failed before writing a receipt
         applyCancelResult(entry, { ok: false, error: "RUN_FAILED", runUrl: run.html_url });
@@ -459,9 +466,9 @@ function go(p) {
 
 function setupSteps() {
   const steps = [
-    [!!state.gh, "חיבור למאגר הפרטי ב-GitHub", "המאגר מריץ את הסנכרון בענן, בחינם, גם כשהטלפון כבוי."],
+    [!!state.gh, "חיבור למאגר הפרטי בענן", "המאגר מריץ את הסנכרון בענן, בחינם, גם כשהטלפון כבוי."],
     [!!state.dataKey, "מפתח הצפנה לנתוני הסנכרון", "נוצר אוטומטית בטלפון ונשמר כסוד מוצפן במאגר."],
-    [state.cards.length > 0, "הוספת כרטיסי אשראי (עד 10)", "פרטי הכניסה נשלחים מוצפנים ישירות ל-GitHub Secrets."],
+    [state.cards.length > 0, "הוספת כרטיסי אשראי (עד 10)", "פרטי הכניסה נשלחים מוצפנים ישירות לכספת הסודות של המאגר."],
     [state.mails.length > 0, "הוספת תיבות דואר (עד 10)", "בעזרת סיסמת אפליקציה. משמשת לזיהוי קבלות ולשליחת בקשות ביטול."],
     [!!state.lastSync, "סנכרון ראשון", "בדרך כלל 3–10 דקות."],
   ];
@@ -473,7 +480,7 @@ function setup() {
     `<section class="panel">${setupSteps()}</section>` +
     (!state.gh || !state.dataKey
       ? `<section class="panel"><h2>חיבור המאגר הפרטי</h2>
-        <p>נדרש מאגר <b>פרטי</b> ב-GitHub עם קבצי הסנכרון, וטוקן מסוג Fine-grained שמורשה <b>רק</b> למאגר הזה. ההוראות המדויקות נמצאות במדריך.</p>
+        <p>הסנכרון רץ בחינם ב-GitLab. צריך רק חשבון GitLab מאומת וטוקן אחד. האפליקציה תקים את המאגר הפרטי לבד.</p>
         ${btn("חיבור ובדיקה", "connect", "", "primary")}</section>`
       : `<section class="panel"><h2>השלב הבא</h2><p>הוסף כרטיסים ותיבות דואר, ואז הפעל סנכרון.</p><div class="flex">${btn("לחשבונות ולתיבות", "accounts", "", "primary")}${state.cards.length || state.mails.length ? btn("סנכרן עכשיו", "sync") : ""}</div></section>`)
   );
@@ -483,7 +490,7 @@ function syncPanel() {
   const ls = state.lastSync;
   const r = running.sync;
   return `<section class="panel"><div class="flex"><h2 class="grow">סנכרון</h2>${r ? "" : btn("סנכרן עכשיו", "sync", "", "primary")}</div>
-    ${r ? `<p>הסנכרון ${r.status === "in_progress" ? "רץ ב-GitHub" : r.status === "queued" ? "ממתין בתור ב-GitHub" : "מופעל"}… בדרך כלל 3–10 דקות. אפשר להמשיך להשתמש באפליקציה.</p><div class="progress"><i></i></div>` : ""}
+    ${r ? `<p>הסנכרון ${r.status === "in_progress" ? "רץ ב-" + SVC() : r.status === "queued" ? "ממתין בתור ב-" + SVC() : "מופעל"}… בדרך כלל 3–10 דקות. אפשר להמשיך להשתמש באפליקציה.</p><div class="progress"><i></i></div>` : ""}
     ${syncError ? `<p class="notice bad">${esc(syncError)}${state.lastRunUrl ? ` <a href="${esc(state.lastRunUrl)}" target="_blank" rel="noopener">ליומן הריצה</a>` : ""}</p>` : ""}
     ${ls ? `<dl class="kv"><dt>עדכון אחרון</dt><dd>${esc(when(ls.at))}</dd><dt>כרטיסים</dt><dd>${ls.cardsOk}/${ls.cards} תקינים</dd><dt>תיבות דואר</dt><dd>${ls.mailsOk}/${ls.mails} תקינות</dd></dl>` : `<p class="muted">עדיין לא בוצע סנכרון. סנכרון אוטומטי רץ כל בוקר.</p>`}
     ${sync && (sync.cards.some((c) => !c.ok) || sync.mails.some((m) => m.ok === false)) ? `<p class="notice warn">יש חשבונות עם שגיאה. ${btn("לפרטים", "accounts", "", "ghost small")}</p>` : ""}
@@ -570,7 +577,7 @@ function accounts() {
   if (!state.gh || !state.dataKey) return `<p class="notice warn">קודם יש לחבר את המאגר הפרטי. ${btn("להגדרה", "setup", "", "primary small")}</p>`;
   return (
     `<section class="panel"><div class="flex"><h2 class="grow">בנקים וכרטיסי אשראי</h2><span class="tag">${state.cards.length}/10</span></div>
-      <p class="muted">חיבור דרך אתר חברת האשראי עם הספרייה הפתוחה israeli-bank-scrapers. הפרטים נשמרים מוצפנים ב-GitHub Secrets בלבד — לא בטלפון ולא בקבצים.</p>
+      <p class="muted">חיבור דרך אתר חברת האשראי עם הספרייה הפתוחה israeli-bank-scrapers. הפרטים נשמרים מוצפנים בכספת הסודות של המאגר בלבד — לא בטלפון ולא בקבצים.</p>
       ${state.cards.map((c) => `<div class="row"><div class="grow"><b>${esc(c.label)}</b><small>${esc(COMPANIES[c.company]?.name || c.company)}${c.hint ? " · " + esc(c.hint) : ""}</small>${cardStatus(c)}</div><div class="flex">${btn("עדכון פרטים", "editcard", c.slot, "ghost small")}${btn("הסרה", "rmcard", c.slot, "danger small")}</div></div>`).join("") || empty("לא חוברו כרטיסים")}
       ${state.cards.length < MAX_SLOTS ? btn("＋ חיבור בנק / כרטיס אשראי", "addcard", "", "primary") : ""}</section>` +
     `<section class="panel"><div class="flex"><h2 class="grow">תיבות דואר</h2><span class="tag">${state.mails.length}/10</span></div>
@@ -605,19 +612,66 @@ function cancelPage() {
 
 function settings() {
   return (
-    `<section class="panel"><h2>חיבור GitHub</h2>${state.gh ? `<dl class="kv"><dt>מאגר</dt><dd dir="ltr">${esc(state.gh.owner + "/" + state.gh.repo)}</dd><dt>ענף</dt><dd dir="ltr">${esc(state.gh.branch)}</dd></dl>` : `<p>לא מחובר</p>`}
+    `<section class="panel"><h2>חיבור לענן (${state.gh ? SVC() : "לא מחובר"})</h2>${state.gh ? `<dl class="kv"><dt>מאגר</dt><dd dir="ltr">${esc(state.gh.owner + "/" + state.gh.repo)}</dd><dt>ענף</dt><dd dir="ltr">${esc(state.gh.branch)}</dd></dl>` : `<p>לא מחובר</p>`}
       <div class="flex">${btn(state.gh ? "החלפת טוקן / מאגר" : "חיבור", "connect")}${state.gh && state.dataKey ? btn("החלפת מפתח הצפנה", "rotatekey", "", "ghost") : ""}</div></section>` +
     `<section class="panel"><h2>פרטים אישיים לבקשות ביטול</h2><p class="muted">יופיעו בגוף מייל הביטול כדי שהספק יזהה אותך.</p>${btn("עריכה", "profile", "", "ghost")}</section>` +
     `<section class="panel"><h2>פרטיות</h2><p>הנתונים בטלפון מוצפנים בסיסמת הכספת. הכספת ננעלת אוטומטית אחרי 10 דקות ללא פעילות. נתוני הסנכרון נשמרים במאגר הפרטי רק כקובץ מוצפן.</p>
       <div class="flex">${btn("נעילה עכשיו", "lock", "", "primary")}${btn("גיבוי מנויים (ללא סודות)", "export", "", "ghost")}${btn("ייבוא מהגרסה הקודמת", "import", "", "ghost")}</div></section>` +
-    `<section class="panel"><h2>מחיקה</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-GitHub", "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
+    `<section class="panel"><h2>מחיקה</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-" + SVC(), "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
     `<p class="muted">Subvault 3.0 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
   );
 }
 
 // ------------------------------------------------------------------ dialogs
 function connectDialog() {
-  const g = state.gh || {};
+  open(
+    "חיבור GitLab (חינם)",
+    `<ol class="steps">
+       <li><b>חשבון GitLab מאומת</b><small>נרשמים ב-gitlab.com ומשלימים אימות זהות (בדרך כלל קוד SMS). בלי האימות GitLab לא מריצים את הסנכרון.</small></li>
+       <li><b>טוקן</b><small>בכפתור למטה: Token name: subvault · Expiration date: הכי רחוק שמותר · Scopes: לסמן רק <b dir="ltr">api</b> · Create. מעתיקים את הטוקן (מתחיל ב-glpat-).</small></li>
+       <li><b>הקמה אוטומטית</b><small>מדביקים כאן. האפליקציה יוצרת מאגר פרטי בשם subvault, מעלה אליו את קוד הסנכרון, שומרת את מפתח ההצפנה וקובעת סנכרון יומי.</small></li>
+     </ol>
+     <a class="btn ghost" href="https://gitlab.com/-/user_settings/personal_access_tokens?name=subvault&scopes=api" target="_blank" rel="noopener">יצירת טוקן ב-GitLab</a>
+     <label for="token">הטוקן (glpat-…)</label><input id="token" name="token" type="password" dir="ltr" required autocomplete="off" spellcheck="false">
+     <p class="muted">הטוקן נשמר רק בכספת המוצפנת בטלפון, ובמאגר הפרטי כמשתנה מוסתר (כדי שהסנכרון יוכל לשמור את התוצאות המוצפנות). לא להדביק אותו בשום מקום אחר.</p>
+     <p class="muted">יש לך מאגר GitHub פעיל? ${btn("חיבור ל-GitHub במקום", "connectgh", "", "ghost small")}</p>`,
+    submitBtn("הקמה וחיבור"),
+    async (d) => {
+      const token = d.get("token").trim();
+      if (!/^[A-Za-z0-9_.:-]{20,}$/.test(token)) throw new Error("הטוקן לא נראה תקין. העתק אותו שוב מ-GitLab.");
+      const r = await fetch("./gitlab-bundle.json", { cache: "no-store" });
+      if (!r.ok) throw new Error("לא ניתן לטעון את קוד הסנכרון. בדוק חיבור לאינטרנט.");
+      const bundle = await r.json();
+      const cfg = await bootstrap(token, bundle, (t) => ($("#formError").textContent = t));
+      const g = { provider: "gitlab", token, owner: cfg.owner, repo: cfg.repo, projectId: cfg.projectId, branch: cfg.branch, webUrl: cfg.webUrl, bundle: bundle.version };
+      const c = glClient(g);
+      $("#formError").textContent = "שומר מפתח הצפנה…";
+      const secrets = await c.secretNames();
+      const switched = state.gh?.provider !== "gitlab";
+      state.gh = g;
+      if (switched || !state.dataKey || !secrets.includes("SV_DATA_KEY")) {
+        const k = vault.newDataKey();
+        await c.putSecret("SV_DATA_KEY", k);
+        state.dataKey = k;
+        log("GitLab", "נוצר מפתח הצפנה לנתוני הסנכרון");
+      }
+      // reconcile slots with what actually exists in the new project (moving from GitHub = re-enter, secrets can't be read back)
+      const before = state.cards.length + state.mails.length;
+      state.cards = state.cards.filter((x) => secrets.includes("SV_CARD_" + x.slot));
+      state.mails = state.mails.filter((x) => secrets.includes("SV_MAIL_" + x.slot));
+      if (switched) sync = null;
+      log("GitLab", "המאגר הוקם, חובר ואומת");
+      close();
+      page = "accounts";
+      await save();
+      loadData();
+      toast(before && switched ? "GitLab חובר. עכשיו הוסף מחדש את הכרטיסים והתיבות" : "GitLab חובר ואומת");
+    },
+  );
+}
+
+function connectGithubDialog() {
+  const g = state.gh?.provider === "gitlab" ? {} : state.gh || {};
   open(
     "חיבור המאגר הפרטי",
     `<p class="notice">צור טוקן ב-GitHub: Settings → Developer settings → Fine-grained tokens. Repository access: <b>רק המאגר הפרטי</b>. הרשאות: Actions – Read and write · Secrets – Read and write · Contents – Read-only.</p>
@@ -638,17 +692,17 @@ function connectDialog() {
       for (const f of ["sync.yml", "cancel.yml"])
         if (!names.includes(".github/workflows/" + f)) throw new Error(`הקובץ .github/workflows/${f} חסר במאגר. העלה את קבצי הסנכרון לפי המדריך.`);
       const secrets = await c.secretNames(); // proves Secrets permission
-      state.gh = { ...cfg, branch: info.default_branch || "main" };
+      state.gh = { ...cfg, provider: "github", branch: info.default_branch || "main" };
       if (!state.dataKey || !secrets.includes("SV_DATA_KEY")) {
         const k = vault.newDataKey();
         await c.putSecret("SV_DATA_KEY", k);
         state.dataKey = k;
-        log("GitHub", "נוצר מפתח הצפנה לנתוני הסנכרון");
+        log(SVC(), "נוצר מפתח הצפנה לנתוני הסנכרון");
       }
       // reconcile slots with what actually exists in GitHub
       state.cards = state.cards.filter((x) => secrets.includes("SV_CARD_" + x.slot));
       state.mails = state.mails.filter((x) => secrets.includes("SV_MAIL_" + x.slot));
-      log("GitHub", "המאגר חובר ואומת");
+      log(SVC(), "המאגר חובר ואומת");
       close();
       page = "accounts";
       await save();
@@ -680,7 +734,7 @@ function cardDialog(slot, preset) {
       const s = existing ? existing.slot : freeSlot(state.cards);
       if (!s) throw new Error("הגעת למגבלה של 10 חשבונות");
       await gh().putSecret("SV_CARD_" + s, JSON.stringify(secret));
-      if (!(await gh().secretNames()).includes("SV_CARD_" + s)) throw new Error("GitHub לא אישר את שמירת הפרטים");
+      if (!(await gh().secretNames()).includes("SV_CARD_" + s)) throw new Error(SVC() + " לא אישר את שמירת הפרטים");
       const hint = secret.card6Digits ? "•••• " + secret.card6Digits.slice(-4) : "";
       const meta = { slot: s, company: co, label: secret.label, hint, addedAt: new Date().toISOString() };
       state.cards = [...state.cards.filter((c) => c.slot !== s), meta].sort((a, b) => a.slot - b.slot);
@@ -741,7 +795,7 @@ function mailDialog(slot) {
       const s = existing ? existing.slot : freeSlot(state.mails);
       if (!s) throw new Error("הגעת למגבלה של 10 תיבות");
       await gh().putSecret("SV_MAIL_" + s, JSON.stringify(secret));
-      if (!(await gh().secretNames()).includes("SV_MAIL_" + s)) throw new Error("GitHub לא אישר את שמירת הסוד");
+      if (!(await gh().secretNames()).includes("SV_MAIL_" + s)) throw new Error(SVC() + " לא אישר את שמירת הסוד");
       state.mails = [...state.mails.filter((m) => m.slot !== s), { slot: s, address: secret.address, label: secret.label, provider, addedAt: new Date().toISOString() }].sort((a, b) => a.slot - b.slot);
       log(secret.address, existing ? "סיסמת אפליקציה עודכנה" : "תיבת דואר חוברה");
       close();
@@ -816,7 +870,7 @@ function cancelDialog(s) {
      ${btn("ביטלתי באתר הספק", "manualcancel", s.id, "ghost small")}
      <h3>2. בקשת ביטול בכתב מהמייל שלך</h3>
      ${mails.length
-       ? `<p class="muted">נשלחת מהתיבה שלך דרך GitHub Actions, עם הפניה לסעיף 13ד לחוק הגנת הצרכן. ההצלחה מוצגת רק אחרי ששרת הדואר מאשר קבלה.</p>
+       ? `<p class="muted">נשלחת מהתיבה שלך דרך הסנכרון בענן, עם הפניה לסעיף 13ד לחוק הגנת הצרכן. ההצלחה מוצגת רק אחרי ששרת הדואר מאשר קבלה.</p>
        <label for="slot">לשלוח מתיבה</label><select id="slot" name="slot">${mails.map((m) => `<option value="${m.slot}" ${s.mail === m.slot ? "selected" : ""}>${esc(m.address)}</option>`).join("")}</select>
        <label for="to">כתובת רשמית של הספק לביטולים</label><input id="to" name="to" type="email" dir="ltr" required value="${esc(s.email)}">
        <small>חובה לוודא את הכתובת באתר הספק (עמוד "צור קשר" או תנאי השימוש). Subvault לא מנחש כתובות.</small>
@@ -867,12 +921,13 @@ document.addEventListener("click", async (e) => {
   try {
     switch (a) {
       case "forgot":
-        open("שכחתי סיסמה", `<p>אין דרך לשחזר את הכספת. אפשר למחוק אותה ולהתחיל מחדש: הכרטיסים והתיבות נשארים ב-GitHub, והמנויים שזוהו יחזרו בסנכרון הבא. מנויים שהוספת ידנית יימחקו.</p><label class="check"><input type="checkbox" required> מחק את הכספת מהמכשיר</label>`, submitBtn("מחיקה והתחלה מחדש"), () => { vault.wipe(); close(); showLock(); }, { locked: false });
+        open("שכחתי סיסמה", `<p>אין דרך לשחזר את הכספת. אפשר למחוק אותה ולהתחיל מחדש: הכרטיסים והתיבות נשארים במאגר, והמנויים שזוהו יחזרו בסנכרון הבא. מנויים שהוספת ידנית יימחקו.</p><label class="check"><input type="checkbox" required> מחק את הכספת מהמכשיר</label>`, submitBtn("מחיקה והתחלה מחדש"), () => { vault.wipe(); close(); showLock(); }, { locked: false });
         break;
       case "setup": case "home": case "subs": case "accounts": case "cancel": case "settings":
         go(a);
         break;
       case "connect": connectDialog(); break;
+      case "connectgh": connectGithubDialog(); break;
       case "sync": close(); syncNow(); break;
       case "lock": relock(); break;
       case "addcard": cardDialog(null); break;
@@ -885,11 +940,11 @@ document.addEventListener("click", async (e) => {
         const isCard = a === "rmcard", slot = Number(id);
         const list = isCard ? state.cards : state.mails;
         const item = list.find((x) => x.slot === slot);
-        if (!confirm(`להסיר את ${item.label || item.address}? הסוד יימחק מ-GitHub.`)) return;
+        if (!confirm(`להסיר את ${item.label || item.address}? הסוד יימחק מ-${SVC()}.`)) return;
         await gh().deleteSecret((isCard ? "SV_CARD_" : "SV_MAIL_") + slot);
         if (isCard) state.cards = state.cards.filter((x) => x.slot !== slot);
         else state.mails = state.mails.filter((x) => x.slot !== slot);
-        log(item.label || item.address, "הוסר והסוד נמחק מ-GitHub");
+        log(item.label || item.address, "הוסר והסוד נמחק מ-" + SVC());
         await save();
         break;
       }
@@ -941,7 +996,7 @@ document.addEventListener("click", async (e) => {
           await gh().putSecret("SV_DATA_KEY", k);
           state.dataKey = k;
           sync = null;
-          log("GitHub", "מפתח הצפנה הוחלף");
+          log(SVC(), "מפתח הצפנה הוחלף");
           await save();
           syncNow();
         }
@@ -974,7 +1029,7 @@ document.addEventListener("click", async (e) => {
         });
         break;
       case "wipesecrets":
-        if (!confirm("למחוק מ-GitHub את כל פרטי הכרטיסים, התיבות ומפתח ההצפנה?")) return;
+        if (!confirm("למחוק מ-" + SVC() + " את כל פרטי הכרטיסים, התיבות ומפתח ההצפנה?")) return;
         for (let i = 1; i <= MAX_SLOTS; i++) {
           await gh().deleteSecret("SV_CARD_" + i);
           await gh().deleteSecret("SV_MAIL_" + i);
@@ -984,9 +1039,9 @@ document.addEventListener("click", async (e) => {
         state.mails = [];
         state.dataKey = null;
         sync = null;
-        log("GitHub", "כל הסודות נמחקו");
+        log(SVC(), "כל הסודות נמחקו");
         await save();
-        toast("כל הסודות נמחקו מ-GitHub");
+        toast("כל הסודות נמחקו מ-" + SVC());
         break;
       case "wipe":
         if (confirm("למחוק את הכספת מהמכשיר? פעולה בלתי הפיכה.")) {
