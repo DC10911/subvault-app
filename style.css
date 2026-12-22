@@ -60,3 +60,11 @@ pre{white-space:pre-wrap;background:#f6f7fb;border-radius:10px;padding:10px;font
 .choices button{min-height:52px}
 .choice{flex-direction:column;align-items:flex-start;text-align:start}.choice small{font-size:12px}
 details{margin:8px 0}summary{cursor:pointer;color:var(--brand);padding:6px 0}
+.stages{list-style:none;margin:10px 0;padding:0;display:grid;gap:6px}
+.stages li{display:flex;gap:10px;align-items:center;padding:9px 12px;border-radius:12px;background:#f6f7fb;font-size:14px}
+.stages li .ico{width:18px;text-align:center;color:var(--ok);font-weight:700}
+.stages li.cur{background:#edf1ff;font-weight:600}.stages li.cur .ico{color:var(--brand);animation:blink 1.2s infinite}
+.stages li.otp{background:var(--warnbg)}
+.stages li .t{font-variant-numeric:tabular-nums;color:#4b5563}
+@keyframes blink{50%{opacity:.25}}
+@media (prefers-reduced-motion:reduce){.stages li.cur .ico{animation:none}}
