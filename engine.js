@@ -169,6 +169,17 @@
     );
   }
 
+  /**
+   * Is a cancellation-related e-mail an actual confirmation, or only a reply (e.g. "cancel on our website")?
+   * Conservative: "confirmed" only when the text states the subscription IS cancelled / will end.
+   */
+  function confirmationKind(subject, text) {
+    const s = String(subject || "") + "\n" + String(text || "").slice(0, 3000);
+    if (/we (couldn'?t|could not|were unable to)|unable to cancel|not (been )?cancel|לא (ניתן|הצלחנו) לבטל|לא בוטל|יש לבטל (דרך|באתר|באפליקציה)|please (log ?in|visit|go to)/i.test(s)) return "reply";
+    if (/(has|have) been (cancel(l)?ed|terminated)|(is|was) (now )?cancel(l)?ed|cancellation (is )?(confirmed|complete)|we('ve| have) cancel(l)?ed|your (subscription|membership|plan) (will )?(end|expire)s?|membership (has )?ended|confirm(ation)? of (your )?cancellation|בוטל(ה)? בהצלחה|המנוי (שלך )?בוטל|אישור ביטול|ביטול המנוי (בוצע|אושר)|המנוי יסתיים|הביטול (בוצע|נקלט|אושר)/i.test(s)) return "confirmed";
+    return "reply";
+  }
+
   /** Normalises israeli-bank-scrapers transactions to engine rows (debits only, no installments/pending). */
   function fromScraper(txns) {
     return (txns || [])
@@ -186,6 +197,6 @@
       .filter((t) => t.amount > 0 && currencies.includes(t.currency) && /^\d{4}-\d{2}-\d{2}$/.test(t.date));
   }
 
-  root.Engine = { norm, merchantKey, detect, receipt, chargesAfter, confirmationsFor, fromScraper, addPeriod, currencies };
+  root.Engine = { norm, merchantKey, detect, receipt, chargesAfter, confirmationsFor, confirmationKind, fromScraper, addPeriod, currencies };
   if (typeof module !== "undefined") module.exports = root.Engine;
 })(typeof window !== "undefined" ? window : globalThis);

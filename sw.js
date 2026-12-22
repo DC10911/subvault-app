@@ -1,6 +1,6 @@
 // App-shell cache only. GitHub API calls are cross-origin and never touched or cached here.
-const CACHE = "subvault-v3.4.3";
-const SHELL = ["./", "index.html", "style.css", "app.js", "vault.js", "gh.js", "gl.js", "engine.js", "sealedbox.js",
+const CACHE = "subvault-v3.5.0";
+const SHELL = ["./", "index.html", "style.css", "app.js", "vault.js", "gh.js", "gl.js", "engine.js", "merchants.js", "insights.js", "sealedbox.js",
   "vendor/nacl-fast.min.js", "vendor/blake2b.js", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png"];
 self.addEventListener("install", (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener("activate", (e) =>

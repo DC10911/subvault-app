@@ -69,3 +69,10 @@ details{margin:8px 0}summary{cursor:pointer;color:var(--brand);padding:6px 0}
 @keyframes blink{50%{opacity:.25}}
 @media (prefers-reduced-motion:reduce){.stages li.cur .ico{animation:none}}
 .logtail{white-space:pre-wrap;word-break:break-all;font:12px/1.45 ui-monospace,Menlo,monospace;background:#0f172a;color:#e2e8f0;padding:10px;border-radius:10px;max-height:260px;overflow:auto;text-align:left}
+.pays{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
+.pays h3{margin:0 0 6px}
+table.charges{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
+table.charges th,table.charges td{padding:6px 4px;border-bottom:1px solid var(--line);text-align:right}
+table.charges td[dir=ltr]{text-align:left;word-break:break-all}
+.cardgroup{border:1px solid var(--line);border-radius:14px;padding:10px 12px;margin:10px 0}
+.cardgroup .row{padding:8px 0}

@@ -5,6 +5,8 @@ import { client } from "./gh.js";
 import { glClient, bootstrap } from "./gl.js";
 
 const E = window.Engine;
+const I = window.Insights;
+const M = () => window.Merchants || null;
 const $ = (s, r = document) => r.querySelector(s);
 const MAX_SLOTS = 10;
 const IDLE_LOCK_MS = 10 * 60 * 1000;
@@ -220,6 +222,16 @@ function showLock() {
   );
 }
 
+/** The cancellation agent checks the inbox by itself while a cancellation waits for confirmation (at most every 3 hours). */
+function autoMailCheck() {
+  if (!state || running.sync || !isGL() || !state.mails.length) return;
+  if (!state.subs.some((x) => x.status === "requested")) return;
+  const last = Date.parse(state.lastMailCheck || state.lastSync?.at || 0) || 0;
+  if (Date.now() - last < 3 * 3600e3) return;
+  state.lastMailCheck = new Date().toISOString();
+  syncNow({ only: "mail" });
+}
+
 function afterUnlock() {
   lastActivity = Date.now();
   $("#nav").hidden = false;
@@ -230,7 +242,7 @@ function afterUnlock() {
     loadData();
     resumeOutbox();
     ensureGitLabCode().catch(() => {}); // fix the project's sync code as soon as the app opens
-    syncNow({ resumeOnly: true }); // a sync started earlier keeps running in the cloud: show it again
+    syncNow({ resumeOnly: true }).then(() => autoMailCheck()); // a sync started earlier keeps running in the cloud: show it again
   }
 }
 
@@ -266,6 +278,7 @@ async function loadData() {
       for (const c of sync.cards) if (!state.cards.some((x) => x.slot === c.slot)) state.cards.push({ slot: c.slot, company: c.company, label: c.label, hint: "", restored: true });
       for (const m of sync.mails) if (!state.mails.some((x) => x.slot === m.slot)) state.mails.push({ slot: m.slot, address: m.address, label: m.label, provider: "", restored: true });
       await vault.save(state);
+      cancelAgent();
     }
   } catch (e) {
     syncError = e.name === "OperationError" ? "לא ניתן לפענח את נתוני הסנכרון: מפתח ההצפנה השתנה. הרץ סנכרון חדש." : e.message + (e.hint ? " — " + e.hint : "");
@@ -281,22 +294,21 @@ function allConfirmations() {
   if (!sync) return [];
   return sync.mails.flatMap((m) => (m.confirmations || []).map((c) => ({ ...c, mail: m.slot })));
 }
-const candKey = (c) => [c.key || E.merchantKey(c.name), c.currency, c.period].join("|");
+const candKey = (c) => [c.key || E.merchantKey(c.name), c.currency, c.period, c.card || "", c.account || ""].join("|");
 function matchesSub(c) {
   return state.subs.some(
     (s) =>
       (s.key || E.merchantKey(s.name)) === (c.key || E.merchantKey(c.name)) &&
       s.currency === c.currency &&
+      (!s.account || !c.account || (String(s.card) === String(c.card) && s.account === c.account)) &&
       (s.period === c.period || Math.abs(s.amount - c.amount) <= Math.max(1, c.amount * 0.15)),
   );
 }
 function candidates() {
   if (!sync) return [];
   const out = [];
-  for (const card of sync.cards) {
-    const rows = card.txns || [];
-    for (const c of E.detect(rows, { today: today(), source: "כרטיס · " + card.label })) out.push({ ...c, name: pretty(c.name), raw: c.name, card: card.slot });
-  }
+  for (const g of I.perCard(sync.cards, { today: today() }))
+    for (const c of g.subs) out.push({ ...c, name: c.service && !c.service.ambiguous ? c.service.name : pretty(c.raw), source: "כרטיס · " + g.label + (g.account ? " •••• " + g.account : "") });
   for (const m of sync.mails) {
     for (const r of m.receipts || []) {
       const c = E.receipt(`From: ${r.from}\nSubject: ${r.subject}\n${r.text}`);
@@ -313,7 +325,7 @@ function candidates() {
 }
 
 // ------------------------------------------------------------------ cloud runs (GitLab CI / GitHub Actions): sync
-async function syncNow({ resumeOnly = false } = {}) {
+async function syncNow({ resumeOnly = false, only = "" } = {}) {
   if (resumeOnly && (running.sync || !isGL())) return;
   if (running.sync) {
     running.again = true; // re-check after the current run, so a just-added account is included
@@ -340,12 +352,12 @@ async function syncNow({ resumeOnly = false } = {}) {
       render();
       return;
     }
-    if (!started) started = await gh().dispatch("sync.yml", state.gh.branch);
+    if (!started) started = await gh().dispatch("sync.yml", state.gh.branch, isGL() && only ? { only } : undefined);
     running.sync = { status: started.status || "queued", url: started.html_url || "", runId: started.id, createdAt: started.created_at };
     render();
     watchOtp();
     watchProgress(started);
-    if (!resumeOnly) log("סנכרון", "הופעל ידנית");
+    if (!resumeOnly) log(only === "mail" ? "בדיקת מיילים" : "סנכרון", only === "mail" ? "הסוכן בודק אישורי ביטול" : "הופעל ידנית");
     const run = await waitForRun("sync.yml", t0, (r) => !started?.id || r.id === started.id, (s) => {
       running.sync = { ...running.sync, ...s };
       render();
@@ -561,12 +573,12 @@ async function waitForRun(file, t0, match, onStatus, runId = null) {
 }
 
 // ------------------------------------------------------------------ cloud runs: cancel
-async function dispatchCancel(sub, { slot, to, name, account }) {
+async function dispatchCancel(sub, { slot, to, name, account, domains = "" }) {
   const ref = uid();
   const t0 = Date.now();
   const entry = { ref, subId: sub.id, slot, to, service: sub.name, at: new Date().toISOString(), status: "dispatched" };
   await ensureGitLabCode();
-  const started = await gh().dispatch("cancel.yml", state.gh.branch, { ref, slot: String(slot), to, service: sub.name.slice(0, 100), name: name || "", account: account || "" });
+  const started = await gh().dispatch("cancel.yml", state.gh.branch, { ref, slot: String(slot), to, service: sub.name.slice(0, 100), name: name || "", account: account || "", domains: String(domains).slice(0, 300) });
   if (started?.id) entry.runId = started.id;
   state.outbox.unshift(entry);
   sub.prevStatus = sub.status;
@@ -585,13 +597,14 @@ async function watchCancel(entry, t0 = Date.parse(entry.at)) {
   try {
     const deadline = t0 + 15 * 60 * 1000;
     while (Date.now() < deadline && state) {
-      await new Promise((r) => setTimeout(r, 7000));
+      await new Promise((r) => setTimeout(r, entry.status === "sent" ? 20000 : 7000));
       if (!state) return;
       const env = await gh().dataFile(`outbox/${entry.ref}.enc.json`).catch(() => null);
       if (env) {
         const res = await vault.openEnvelope(env, state.dataKey, "outbox");
         applyCancelResult(entry, res);
-        return;
+        if (!res.ok || res.waitedUntil || !isGL()) return;
+        continue; // the job is still waiting in the inbox for the provider's answer
       }
       const runs = entry.runId && isGL() ? [await gh().run(entry.runId).catch(() => null)].filter(Boolean) : await gh().runs("cancel.yml", 10).catch(() => []);
       const run = runs.find((r) => (entry.runId && r.id === entry.runId) || r.display_title === "cancel " + entry.ref);
@@ -606,11 +619,66 @@ async function watchCancel(entry, t0 = Date.parse(entry.at)) {
   }
 }
 
+/**
+ * Cancellation agent. For every subscription waiting for cancellation it looks for proof:
+ *  1. an e-mail that replies to our request or comes from the provider and SAYS it is cancelled -> "cancelled"
+ *  2. a mere reply (e.g. "cancel on our website") -> shown, still waiting
+ *  3. a new card charge after the request -> alert (alerts())
+ * Savings are counted only for billing dates that passed with no charge on the card.
+ */
+function cancelAgent() {
+  if (!state) return;
+  const conf = [...allConfirmations(), ...state.outbox.flatMap((o) => (o.result?.replies || []).map((r) => ({ ...r, outboxRef: o.ref })))];
+  const rows = allRows();
+  let changed = false;
+  for (const s of state.subs.filter((x) => x.status === "requested")) {
+    const ids = state.outbox.filter((o) => o.subId === s.id && o.result?.messageId).map((o) => o.result.messageId);
+    const svc = I.identify(s.raw || s.name);
+    const domains = [...new Set([...(s.confirmDomains || []), ...(svc?.confirmFrom || []), ...(s.email ? [s.email.split("@")[1]] : [])].filter(Boolean))];
+    const c = I.confirmationFor(s, conf, { messageIds: ids, domains });
+    const after = s.cancelRequestedAt ? E.chargesAfter(s, rows, E.addPeriod(s.cancelRequestedAt, "weekly")) : [];
+    if (c && c.kind === "confirmed" && !after.length) {
+      s.status = "cancelled";
+      s.cancelledAt = c.date > s.cancelRequestedAt ? c.date : s.cancelRequestedAt;
+      s.cancelProof = { from: c.from, fromAddress: c.fromAddress, subject: c.subject, date: c.date };
+      s.cancellationNote = `אומת: מייל אישור ביטול "${c.subject}" מ-${c.fromAddress || c.from} (${c.date}).`;
+      const perYear = I.savings({ ...s, ...(liveOf(s) || {}) }, rows, today()).perYearILS;
+      log(s.name, "הסוכן אימת ביטול" + (perYear ? ` · חיסכון צפוי ${fmt(perYear, "ILS")} בשנה` : ""));
+      toast(`${s.name} בוטל ואומת במייל${perYear ? ` · חוסך ${fmt(perYear, "ILS")} בשנה` : ""}`);
+      changed = true;
+    } else if (c && (!s.reply || s.reply.subject !== c.subject)) {
+      s.reply = { from: c.from, fromAddress: c.fromAddress, subject: c.subject, date: c.date, kind: c.kind, snippet: c.snippet || "" };
+      log(s.name, "התקבלה תשובה מהספק (עדיין לא אישור ביטול)");
+      changed = true;
+    }
+  }
+  if (changed) save();
+}
+
+/** Verified savings across cancelled subscriptions. */
+function savingsTotal() {
+  const rows = allRows();
+  let saved = 0, perYear = 0;
+  for (const s of state.subs.filter((x) => x.status === "cancelled" && x.cancelledAt)) {
+    const v = I.savings({ ...s, ...(liveOf(s) || {}), cancelledAt: s.cancelledAt }, rows, today());
+    saved += v.savedILS;
+    perYear += v.perYearILS;
+  }
+  return { saved: Math.round(saved * 100) / 100, perYear: Math.round(perYear * 100) / 100 };
+}
+
 function applyCancelResult(entry, res) {
   if (!state) return;
   const sub = state.subs.find((s) => s.id === entry.subId);
   entry.status = res.ok ? "sent" : "failed";
-  entry.result = { ok: !!res.ok, messageId: res.messageId || null, error: res.error || null, response: res.response || "", runUrl: res.runUrl || "" };
+  const wasSent = entry.status === "sent";
+  entry.result = { ok: !!res.ok, messageId: res.messageId || null, error: res.error || null, response: res.response || "", runUrl: res.runUrl || "", replies: res.replies || [], waitedUntil: res.waitedUntil || null };
+  if (wasSent && res.ok) {
+    cancelAgent();
+    save();
+    render();
+    return;
+  }
   if (sub) {
     if (res.ok) {
       sub.cancellationNote = `נשלח מ-${res.from || mailLabel(entry.slot)} אל ${entry.to} ב-${when(res.at)}. שרת הדואר אישר קבלה${res.messageId ? " (Message-ID: " + res.messageId + ")" : ""}. ממתין לאישור מהספק.`;
@@ -722,6 +790,55 @@ function home() {
 const filtered = () => state.subs.filter((s) => (filter === "all" || s.status === filter) && E.norm(s.name).includes(E.norm(search)));
 const cardLabel = (slot) => state.cards.find((c) => c.slot === Number(slot))?.label;
 
+/** The subscription's current statement data: charges, ILS actually charged, real service. */
+function liveOf(s) {
+  if (!sync || !s.key) return null;
+  for (const g of I.perCard(sync.cards, { today: today() }))
+    if (String(g.slot) === String(s.card) && (!s.account || g.account === s.account)) {
+      const hit = g.subs.find((x) => x.key === s.key && x.currency === s.currency);
+      if (hit) return hit;
+    }
+  return null;
+}
+const ils = (n) => (n == null ? "—" : fmt(n, "ILS"));
+const cardName = (slot, account) => (cardLabel(slot) || "כרטיס " + slot) + (account ? " •••• " + account : "");
+
+function paysHtml(s) {
+  const live = liveOf(s) || s;
+  const svc = live.service || (s.raw ? I.identify(s.raw) : null);
+  const rec = svc?.ambiguous && sync ? I.receiptFor(live, sync.mails.flatMap((m) => m.receipts || [])) : null;
+  const ch = (live.charges || []).slice(0, 8);
+  return `<section class="pays"><h3>על מה אתה משלם בפועל</h3>
+    <dl class="kv">
+      <dt>השירות</dt><dd>${esc(svc ? (svc.ambiguous ? svc.name + " (חיוב דרך " + (svc.via || svc.name) + ")" : svc.name) : s.name)}${svc?.category ? ` <span class="tag">${esc(svc.category)}</span>` : ""}</dd>
+      ${rec ? `<dt>המוצר לפי הקבלה במייל</dt><dd>${esc(rec.from)} · "${esc(rec.subject)}" (${esc(rec.date)})</dd>` : ""}
+      <dt>כך זה כתוב בדף החיובים</dt><dd dir="ltr">${esc(live.raw || s.raw || s.name)}</dd>
+      <dt>כרטיס</dt><dd>${esc(s.card ? cardName(s.card, s.account) : "לא משויך")}</dd>
+      <dt>חיוב אחרון בפועל</dt><dd>${esc(ils(live.chargedILS))}${live.currency && live.currency !== "ILS" ? ` <small>(${esc(fmt(live.amount, live.currency))} במקור)</small>` : ""}</dd>
+      <dt>עלות לחודש</dt><dd>${esc(ils(live.monthlyILS))}</dd><dt>עלות לשנה</dt><dd><b>${esc(ils(live.yearlyILS))}</b></dd>
+    </dl>
+    ${live.priceChange ? `<p class="notice warn">המחיר השתנה ב-${esc(dd(live.priceChange.date))}: ${esc(fmt(live.priceChange.from, live.priceChange.currency))} ← ${esc(fmt(live.priceChange.to, live.priceChange.currency))}</p>` : ""}
+    ${ch.length ? `<table class="charges"><thead><tr><th>תאריך</th><th>הטקסט בחיוב</th><th>בפועל</th></tr></thead><tbody>${ch.map((t) => `<tr><td>${esc(dd(t.date))}</td><td dir="ltr">${esc(t.raw)}</td><td>${esc(t.charged != null ? fmt(t.charged, "ILS") : fmt(t.amount, t.currency))}</td></tr>`).join("")}</tbody></table>` : `<p class="muted">אין עדיין חיובים מהכרטיס עבור הרשומה הזו.</p>`}
+  </section>`;
+}
+
+/** Subscriptions grouped by physical card, with the monthly total actually charged on each. */
+function byCardPanel() {
+  if (!sync) return "";
+  const groups = I.perCard(sync.cards, { today: today() }).filter((g) => g.subs.length);
+  if (!groups.length) return "";
+  const dup = I.duplicates(groups);
+  return `<section class="panel"><h2>לפי כרטיס אשראי</h2><p class="muted">חיובים חוזרים שזוהו בכל כרטיס בנפרד, בסכום שחויב בפועל בשקלים.</p>
+    ${dup.map((list) => `<p class="notice bad">אותו שירות מחויב ביותר מכרטיס אחד: <b>${esc(list[0].name)}</b> — ${list.map((x) => esc(cardName(x.card, x.account))).join(" + ")}</p>`).join("")}
+    ${groups
+      .map((g) => {
+        const total = g.subs.reduce((a, x) => a + (x.monthlyILS || 0), 0);
+        return `<div class="cardgroup"><div class="flex"><b class="grow">${esc(g.label)}${g.account ? " •••• " + esc(g.account) : ""}</b><span class="money">${esc(fmt(total, "ILS"))} לחודש</span></div>
+          ${g.subs.map((x) => `<div class="row"><div class="grow"><b>${esc(x.name)}</b><small dir="ltr">${esc(x.raw)}</small><small>${esc(periods[x.period])} · אחרון ${esc(dd(x.lastCharge))}${x.priceChange ? " · המחיר השתנה" : ""}</small></div><span class="money">${esc(ils(x.chargedILS))}</span></div>`).join("")}</div>`;
+      })
+      .join("")}</section>`;
+}
+
 function subList(items) {
   if (!items.length) return empty("אין מנויים להצגה");
   return items
@@ -748,6 +865,7 @@ function candidateList() {
 
 function subs() {
   return (
+    byCardPanel() +
     candidateList() +
     `<section class="panel"><div class="filters"><input id="search" placeholder="חיפוש…" value="${esc(search)}" aria-label="חיפוש"><select id="filter" aria-label="סינון"><option value="all">הכול</option>${Object.entries(statusLabel)
       .filter(([k]) => k !== "candidate")
@@ -790,15 +908,23 @@ function cancelPage() {
   const rows = allRows();
   return (
     alerts() +
+    (() => {
+      const t = savingsTotal();
+      return state.subs.some((x) => x.status === "cancelled")
+        ? `<div class="hero"><span>חסכת עד היום (חיובים שלא ירדו, מאומת מול הכרטיס)</span><strong>${esc(fmt(t.saved, "ILS"))}</strong><div class="stats"><span><b>${esc(fmt(t.perYear, "ILS"))}</b>חיסכון צפוי בשנה</span><span><b>${state.subs.filter((x) => x.status === "cancelled").length}</b>בוטלו</span></div></div>`
+        : "";
+    })() +
     `<section class="panel"><h2>מעקב ואימות ביטולים</h2>
      <p class="muted">מנוי מסומן "בוטל" רק כשיש אישור. המערכת בודקת בכל סנכרון: האם הגיע מייל אישור ביטול, והאם עדיין יורד חיוב.</p>
      ${list.length ? list.map((s) => {
        const found = E.confirmationsFor(s, conf, s.cancelRequestedAt);
        const after = s.cancelRequestedAt ? E.chargesAfter(s, rows, E.addPeriod(s.cancelRequestedAt, "weekly")) : [];
        return `<div class="row"><div class="grow"><b>${esc(s.name)}</b> ${tag(s)}<small>${esc(s.cancellationNote || "")}</small>
-         ${found.length ? `<p class="notice ok">נמצא מייל שנראה כאישור ביטול: "${esc(found[0].subject)}" (${esc(found[0].date)})</p>` : ""}
+         ${s.cancelProof ? `<p class="notice ok">אומת: "${esc(s.cancelProof.subject)}" מ-${esc(s.cancelProof.fromAddress || s.cancelProof.from)} (${esc(s.cancelProof.date)})</p>` : found.length && s.status === "requested" ? `<p class="notice">נמצא מייל בנושא ביטול: "${esc(found[0].subject)}" (${esc(found[0].date)}) — הסוכן בודק אם זה אישור</p>` : ""}
+         ${s.status === "requested" && s.reply ? `<p class="notice warn">תשובה מהספק (לא אישור ביטול): "${esc(s.reply.subject)}" (${esc(s.reply.date)})${s.reply.snippet ? `<br><small>${esc(s.reply.snippet.slice(0, 240))}</small>` : ""}</p>` : ""}
+         ${s.status === "cancelled" ? (() => { const v = I.savings({ ...s, ...(liveOf(s) || {}) }, rows, today()); return `<small>חיסכון מאומת: ${esc(fmt(v.savedILS, "ILS"))} (${v.missed.length} חיובים שלא ירדו) · צפוי ${esc(fmt(v.perYearILS, "ILS"))} בשנה</small>`; })() : ""}
          ${after.length ? `<p class="notice bad">חיוב אחרי בקשת הביטול: ${after.map((t) => esc(t.date + " " + fmt(t.amount, t.currency))).join(", ")}</p>` : ""}
-         ${s.status === "requested" && sync && !after.length && !found.length ? `<small>אין עדיין אישור מהספק. נבדק שוב בכל סנכרון.</small>` : ""}
+         ${s.status === "requested" && !after.length && !s.reply ? `<small>הסוכן ממתין לאישור מהספק: סורק את תיבת הדואר בכל סנכרון ובבדיקת מיילים. ${btn("בדוק מיילים עכשיו", "mailcheck", "", "ghost small")}</small>` : ""}
          </div><div class="flex">${s.status === "requested" ? btn("המשך ביטול", "startcancel", s.id, "secondary small") + btn("סימון כבוטל", "markcancelled", s.id, "primary small") : btn("פרטים", "edit", s.id, "ghost small")}</div></div>`;
      }).join("") : empty("אין ביטולים בתהליך", "בחר מנוי ולחץ ״ביטול״.")}</section>` +
     `<section class="panel"><h2>בקשות שנשלחו</h2>${state.outbox.length ? state.outbox.slice(0, 20).map((o) => `<div class="row"><div class="grow"><b>${esc(o.service)}</b><small>${esc(when(o.at))} · אל ${esc(o.to)} · מ-${esc(mailLabel(o.slot))}</small>${o.result?.messageId ? `<small>Message-ID: ${esc(o.result.messageId)}</small>` : ""}</div><span class="tag ${o.status === "sent" ? "ok" : o.status === "failed" ? "bad" : "warn"}">${o.status === "sent" ? "נשלח ואומת" : o.status === "failed" ? "נכשל" : "בשליחה…"}</span></div>`).join("") : empty("לא נשלחו בקשות")}</section>` +
@@ -814,7 +940,7 @@ function settings() {
     `<section class="panel"><h2>פרטיות</h2><p>הנתונים בטלפון מוצפנים בסיסמת הכספת. הכספת ננעלת אוטומטית אחרי 10 דקות ללא פעילות. נתוני הסנכרון נשמרים במאגר הפרטי רק כקובץ מוצפן.</p>
       <div class="flex">${btn("נעילה עכשיו", "lock", "", "primary")}${btn("גיבוי מנויים (ללא סודות)", "export", "", "ghost")}${btn("ייבוא מהגרסה הקודמת", "import", "", "ghost")}</div></section>` +
     `<section class="panel"><h2>מחיקה</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-" + SVC(), "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
-    `<p class="muted">Subvault 3.4.3 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
+    `<p class="muted">Subvault 3.5.0 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
   );
 }
 
@@ -1026,14 +1152,15 @@ function editDialog(s) {
      <label for="card">כרטיס</label><select id="card" name="card">${opt(state.cards, s?.card, (x) => x.label)}</select>
      <label for="url">קישור רשמי לביטול (https)</label><input id="url" name="url" type="url" dir="ltr" value="${esc(s?.url)}" placeholder="https://">
      <label for="email">כתובת רשמית של הספק לבקשות ביטול</label><input id="email" name="email" type="email" dir="ltr" value="${esc(s?.email)}">
-     ${s?.evidence ? `<p class="notice">${esc(s.source || "")} · ${esc(s.evidence)}</p>` : ""}`,
+     ${s?.evidence ? `<p class="notice">${esc(s.source || "")} · ${esc(s.evidence)}</p>` : ""}
+     ${s ? paysHtml(s) : ""}`,
     (s ? `<button type="button" class="danger" data-action="delete" data-id="${esc(s.id)}">מחיקת רשומה</button>` : "") + submitBtn("שמירה"),
     async (d) => {
       const url = String(d.get("url")).trim();
       if (url && !/^https:\/\//i.test(url)) throw new Error("קישור חייב להתחיל ב-https://");
       const vals = {
         name: String(d.get("name")).trim(),
-        key: E.merchantKey(String(d.get("name"))),
+        key: s?.raw ? s.key : E.merchantKey(String(d.get("name"))),
         amount: Number(d.get("amount")),
         currency: d.get("currency"),
         period: d.get("period"),
@@ -1057,11 +1184,15 @@ function editDialog(s) {
 }
 
 function cancelDialog(s) {
-  const link = cancelLink(s);
+  const svc = (s.raw || s.name) && I.identify(s.raw || s.name);
+  const link = s.url || svc?.cancelUrl || cancelLink(s);
+  if (!s.email && svc?.cancelEmail) s.email = svc.cancelEmail;
+  if (!s.confirmDomains?.length && svc?.confirmFrom?.length) s.confirmDomains = svc.confirmFrom;
   const mails = state.mails;
   open(
     "ביטול מנוי · " + s.name,
     `<p class="notice">שתי דרכים לביטול בפועל. מחיקה מהרשימה <b>אינה</b> מבטלת חיוב.</p>
+     <p class="muted">אחרי שתבטל, הסוכן ממשיך לבד: סורק את תיבת הדואר שלך לאישור הביטול מ${esc(svc?.name || s.name)}, מוודא שלא יורד חיוב נוסף בכרטיס, ומסמן "בוטל" רק עם הוכחה — ואז מציג כמה חסכת.</p>
      <h3>1. דרך הספק</h3>${link ? `<a class="btn secondary" href="${esc(link)}" target="_blank" rel="noopener noreferrer">פתיחת עמוד הביטול של הספק</a>` : `<p class="muted">אין קישור ידוע. אפשר להוסיף קישור רשמי בפרטי המנוי.</p>`}
      ${btn("ביטלתי באתר הספק", "manualcancel", s.id, "ghost small")}
      <h3>2. בקשת ביטול בכתב מהמייל שלך</h3>
@@ -1080,7 +1211,7 @@ function cancelDialog(s) {
       if (!/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(to)) throw new Error("כתובת לא תקינה");
       if (state.outbox.some((o) => o.subId === s.id && o.status === "dispatched")) throw new Error("כבר נשלחת בקשה למנוי הזה. המתן לתוצאה.");
       if (d.get("name")) state.profile.name = String(d.get("name")).trim();
-      await dispatchCancel(s, { slot: Number(d.get("slot")), to, name: d.get("name"), account: d.get("account") });
+      await dispatchCancel(s, { slot: Number(d.get("slot")), to, name: d.get("name"), account: d.get("account"), domains: (s.confirmDomains || []).join(",") });
       close();
       go("cancel");
       toast("הבקשה הופעלה — ממתין לאישור שרת הדואר");
@@ -1158,8 +1289,9 @@ document.addEventListener("click", async (e) => {
         const c = (window.__cands || [])[Number(id)];
         if (!c) return;
         if (a === "accept") {
-          const { card, mail, raw, ...rest } = c;
-          state.subs.unshift({ ...rest, id: uid(), status: "active", card: card || null, mail: mail || null, email: "" });
+          const { card, mail, charges, ...rest } = c;
+          const svc = c.service || null;
+          state.subs.unshift({ ...rest, id: uid(), status: "active", card: card || null, mail: mail || null, url: svc?.cancelUrl || "", email: svc?.cancelEmail || "", confirmDomains: svc?.confirmFrom || [] });
           log(c.name, "אושר כמנוי");
         } else {
           state.dismissed.push(candKey(c));
@@ -1182,6 +1314,7 @@ document.addEventListener("click", async (e) => {
         }
         break;
       case "markcancelled": if (sub) markCancelledDialog(sub); break;
+      case "mailcheck": state.lastMailCheck = new Date().toISOString(); syncNow({ only: "mail" }); break;
       case "profile":
         open("פרטים לבקשות ביטול", `<label for="pname">שם מלא</label><input id="pname" name="name" maxlength="80" value="${esc(state.profile.name)}">`, submitBtn("שמירה"), async (d) => { state.profile.name = String(d.get("name")).trim(); close(); await save(); });
         break;
