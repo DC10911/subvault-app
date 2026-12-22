@@ -78,3 +78,11 @@ export async function openEnvelope(env, keyB64, purpose) {
 }
 
 export const newDataKey = () => b64(crypto.getRandomValues(new Uint8Array(32)));
+
+/** Encrypts an envelope readable by sync/crypto.js (used to hand a one-time bank code to the running sync). */
+export async function sealEnvelope(obj, keyB64, purpose) {
+  const k = await crypto.subtle.importKey("raw", unb64(keyB64), "AES-GCM", false, ["encrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: new TextEncoder().encode("subvault/v1/" + purpose) }, k, new TextEncoder().encode(JSON.stringify(obj)));
+  return { v: 1, alg: "A256GCM", purpose, iv: b64(iv), ct: b64(new Uint8Array(ct)) };
+}

@@ -77,6 +77,9 @@ const CARD_ERRORS = {
   INVALID_PASSWORD: "פרטי ההתחברות נדחו. הסנכרון לכרטיס הזה הושהה כדי לא לנעול את החשבון באתר החברה — עדכן פרטים.",
   CHANGE_PASSWORD: "חברת האשראי דורשת להחליף סיסמה. החלף אותה באתר/באפליקציה של החברה ועדכן כאן.",
   ACCOUNT_BLOCKED: "החשבון באתר החברה חסום. פנה לחברה, ואחר כך עדכן פרטים כאן.",
+  OTP_TIMEOUT: "האתר ביקש קוד מה-SMS ולא הוזן קוד באפליקציה תוך 5 דקות. הפעל סנכרון והזן את הקוד כשיופיע המסך.",
+  OTP_INVALID: "הקוד שהוזן לא תקין. הפעל סנכרון חדש.",
+  OTP_RELAY: "לא הצלחנו לבקש את הקוד מהאפליקציה. נסה שוב.",
   TIMEOUT: "אתר החברה לא הגיב בזמן. ננסה שוב בסנכרון הבא. אם זה חוזר — ייתכן שהאתר חוסם גישה משרתים בחו״ל.",
   TWO_FACTOR_RETRIEVER_MISSING: "החברה דרשה קוד חד-פעמי (OTP). סנכרון אוטומטי אינו אפשרי לכרטיס הזה כרגע.",
   INVALID_SECRET: "הסוד השמור במאגר פגום. הסר את הכרטיס והוסף אותו מחדש.",
@@ -320,6 +323,7 @@ async function syncNow() {
   try {
     await ensureGitLabCode();
     const started = await gh().dispatch("sync.yml", state.gh.branch);
+    watchOtp();
     log("סנכרון", "הופעל ידנית");
     const run = await waitForRun("sync.yml", t0, (r) => !started?.id || r.id === started.id, (s) => {
       running.sync = s;
@@ -352,6 +356,50 @@ async function syncNow() {
       setTimeout(syncNow, 1000);
     }
   }
+}
+
+// ------------------------------------------------------------------ one-time code from the bank, while a sync runs
+const otpSeen = new Set();
+async function watchOtp() {
+  if (!isGL() || watchOtp.on) return;
+  watchOtp.on = true;
+  try {
+    while (running.sync && state) {
+      await new Promise((r) => setTimeout(r, 5000));
+      if (!state) return;
+      const env = await gh().dataFile("otp/request.enc.json").catch(() => null);
+      if (!env) continue;
+      const req = await vault.openEnvelope(env, state.dataKey, "otp").catch(() => null);
+      if (!req || otpSeen.has(req.id) || Date.now() - Date.parse(req.at) > 5 * 60 * 1000) continue;
+      otpSeen.add(req.id);
+      otpDialog(req);
+    }
+  } finally {
+    watchOtp.on = false;
+  }
+}
+
+function otpDialog(req) {
+  const until = Date.parse(req.at) + 5 * 60 * 1000;
+  open(
+    "קוד אימות מ" + (COMPANIES[req.company]?.name || req.label),
+    `<p class="notice"><b>${esc(req.label)}</b> שלח לך עכשיו קוד ב-SMS (או במייל). הזן אותו כאן, והסנכרון ישלים את הכניסה.</p>
+     ${req.prompt ? `<small class="muted">מה שמופיע באתר: ${esc(req.prompt.slice(0, 220))}</small>` : ""}
+     <label for="otp">הקוד שקיבלת</label>
+     <input id="otp" name="otp" inputmode="numeric" autocomplete="one-time-code" dir="ltr" required pattern="[0-9A-Za-z]{3,12}" maxlength="12" autofocus>
+     <p class="muted">יש לך עד ${esc(new Date(until).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" }))}. הקוד מוצפן ונמחק מיד אחרי השימוש.</p>`,
+    submitBtn("שליחת הקוד"),
+    async (d) => {
+      const code = String(d.get("otp") || "").trim();
+      if (!/^[0-9A-Za-z]{3,12}$/.test(code)) throw new Error("הקוד לא תקין");
+      if (Date.now() > until) throw new Error("עברו 5 דקות. הפעל סנכרון חדש וקבל קוד חדש.");
+      const sealed = await vault.sealEnvelope({ code }, state.dataKey, "otp-answer");
+      await gh().putOtp("SV_OTP_" + req.id, JSON.stringify(sealed));
+      log(req.label, "קוד אימות נשלח לסנכרון");
+      close();
+      toast("הקוד נשלח. הסנכרון ממשיך…");
+    },
+  );
 }
 
 /** GitLab: if the app carries newer sync code than the project, upload it first (one commit). */
@@ -648,7 +696,7 @@ function settings() {
     `<section class="panel"><h2>פרטיות</h2><p>הנתונים בטלפון מוצפנים בסיסמת הכספת. הכספת ננעלת אוטומטית אחרי 10 דקות ללא פעילות. נתוני הסנכרון נשמרים במאגר הפרטי רק כקובץ מוצפן.</p>
       <div class="flex">${btn("נעילה עכשיו", "lock", "", "primary")}${btn("גיבוי מנויים (ללא סודות)", "export", "", "ghost")}${btn("ייבוא מהגרסה הקודמת", "import", "", "ghost")}</div></section>` +
     `<section class="panel"><h2>מחיקה</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-" + SVC(), "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
-    `<p class="muted">Subvault 3.2.3 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
+    `<p class="muted">Subvault 3.3.0 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
   );
 }
 
