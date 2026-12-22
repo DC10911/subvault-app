@@ -814,7 +814,7 @@ function settings() {
     `<section class="panel"><h2>פרטיות</h2><p>הנתונים בטלפון מוצפנים בסיסמת הכספת. הכספת ננעלת אוטומטית אחרי 10 דקות ללא פעילות. נתוני הסנכרון נשמרים במאגר הפרטי רק כקובץ מוצפן.</p>
       <div class="flex">${btn("נעילה עכשיו", "lock", "", "primary")}${btn("גיבוי מנויים (ללא סודות)", "export", "", "ghost")}${btn("ייבוא מהגרסה הקודמת", "import", "", "ghost")}</div></section>` +
     `<section class="panel"><h2>מחיקה</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-" + SVC(), "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
-    `<p class="muted">Subvault 3.4.2 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
+    `<p class="muted">Subvault 3.4.3 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
   );
 }
 
