@@ -25,7 +25,10 @@ const toRun = (p) => ({
   html_url: p.web_url,
   event: "workflow_dispatch",
   display_title: p.name || "",
+  state: p.status, // raw GitLab status: created, waiting_for_resource, preparing, pending, running, ...
+  source: p.source,
 });
+const ACTIVE = new Set(["created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"]);
 
 export function glClient({ owner, repo, token, projectId }, fetchFn = (...a) => fetch(...a)) {
   const pid = () => encodeURIComponent(projectId || `${owner}/${repo}`);
@@ -115,6 +118,22 @@ export function glClient({ owner, repo, token, projectId }, fetchFn = (...a) => 
     },
     async run(id) {
       return toRun(await call(`/projects/${pid()}/pipelines/${Number(id)}`));
+    },
+    /** Live progress of a pipeline: its job (state, queue time, start) and the tail of the job log. */
+    async progress(id) {
+      const jobs = await call(`/projects/${pid()}/pipelines/${Number(id)}/jobs`);
+      const job = jobs[0];
+      if (!job) return { job: null, log: "" };
+      let log = "";
+      if (job.started_at) log = (await call(`/projects/${pid()}/jobs/${job.id}/trace`, { raw: true, allow404: true }).catch(() => "")) || "";
+      return { job: { id: job.id, status: job.status, started_at: job.started_at, queued_duration: job.queued_duration, web_url: job.web_url }, log: log.slice(-60000) };
+    },
+    /** Sync pipelines that have not finished yet (they hold the resource group, so a new run would wait behind them). */
+    async activeRuns(file) {
+      return (await api.runs(file, 20)).filter((r) => ACTIVE.has(r.state));
+    },
+    async cancelRun(id) {
+      return call(`/projects/${pid()}/pipelines/${Number(id)}/cancel`, { method: "POST" });
     },
     async dataFile(path) {
       const t = await call(`/projects/${pid()}/repository/files/${encodeURIComponent(path)}/raw?ref=data&_=${Date.now()}`, { raw: true, allow404: true });

@@ -322,13 +322,29 @@ async function syncNow() {
   render();
   try {
     await ensureGitLabCode();
-    const started = await gh().dispatch("sync.yml", state.gh.branch);
+    let started = null;
+    if (isGL()) {
+      // an unfinished sync holds the project's run lock, so a new one would only wait behind it:
+      // follow a recent one, cancel ones that are stuck
+      const act = await gh().activeRuns("sync.yml").catch(() => []);
+      for (const r of act) {
+        if (!started && Date.now() - Date.parse(r.created_at) < 25 * 60 * 1000) started = r;
+        else await gh().cancelRun(r.id).catch(() => {});
+      }
+      if (started) log("סנכרון", "ממשיך לעקוב אחרי סנכרון שכבר רץ");
+    }
+    if (!started) started = await gh().dispatch("sync.yml", state.gh.branch);
+    running.sync = { status: started.status || "queued", url: started.html_url || "", runId: started.id, createdAt: started.created_at };
+    render();
     watchOtp();
+    watchProgress(started);
     log("סנכרון", "הופעל ידנית");
     const run = await waitForRun("sync.yml", t0, (r) => !started?.id || r.id === started.id, (s) => {
-      running.sync = s;
+      running.sync = { ...running.sync, ...s };
       render();
     }, started?.id);
+    if (isGL()) await refreshProgress(started).catch(() => {});
+    state.lastRunStages = running.sync?.stages || null;
     if (run.conclusion === "success") {
       await loadData();
       toast("הסנכרון הסתיים");
@@ -356,6 +372,76 @@ async function syncNow() {
       setTimeout(syncNow, 1000);
     }
   }
+}
+
+// ------------------------------------------------------------------ live progress of the cloud run (from the real job log)
+const mmss = (sec) => { sec = Math.max(0, Math.round(sec)); return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`; };
+
+/** Turns the pipeline/job state and the job log's "SV-STAGE <epoch> <name> ..." lines into timed steps. */
+export function parseStages({ run, job, log, now = Date.now(), cardLabel = (n) => "כרטיס " + n, mailLabel: mLabel = (n) => "תיבה " + n }) {
+  const steps = [];
+  const created = Date.parse(run?.created_at || "") || now;
+  const started = job?.started_at ? Date.parse(job.started_at) : null;
+  const waitLabel = run?.state === "waiting_for_resource" || job?.status === "waiting_for_resource" ? "ממתין שריצה קודמת תסתיים" : "ממתין לשרת פנוי ב-GitLab";
+  steps.push({ key: "queue", label: started ? "המתנה לשרת ב-GitLab" : waitLabel, start: created, end: started });
+  if (!started) return steps;
+  steps.push({ key: "boot", label: "הפעלת השרת והורדת סביבת העבודה", start: started, end: null });
+  const results = {};
+  for (const m of String(log || "").matchAll(/card (\d+): (ok, \d+ debits|FAILED \w+|skipped)/g)) results["card" + m[1]] = m[2];
+  for (const m of String(log || "").matchAll(/mail (\d+): (ok|FAILED \w+)/g)) results["mail" + m[1]] = m[2];
+  for (const m of String(log || "").matchAll(/^.*?SV-STAGE (\d{9,}) (\w+)(?: (\S+))?(?: (\S+))?/gm)) {
+    const t = Number(m[1]) * 1000, name = m[2], n = m[3];
+    const label =
+      name === "npm" ? "התקנת רכיבים" :
+      name === "browser" ? "התקנת דפדפן" :
+      name === "card" ? "כניסה ל" + cardLabel(n) :
+      name === "otp" ? "ממתין לקוד ה-SMS שלך (" + cardLabel(n) + ")" :
+      name === "mail" ? "סריקת " + mLabel(n) :
+      name === "save" ? "שמירת התוצאות המוצפנות" : name === "done" ? "" : name;
+    steps[steps.length - 1].end = t;
+    if (name === "done") break;
+    for (const prev of steps) if (prev.key === name + (n || "")) prev.result = undefined; // the outcome belongs to the last attempt
+    steps.push({ key: name + (n || ""), label, start: t, end: null, otp: name === "otp", result: name === "card" || name === "mail" ? results[name + n] : undefined });
+  }
+  const finished = ["success", "failed", "canceled"].includes(job?.status);
+  const last = steps[steps.length - 1];
+  if (finished && !last.end) last.end = now;
+  for (const st of steps) st.sec = ((st.end || now) - st.start) / 1000;
+  return steps;
+}
+
+async function refreshProgress(started) {
+  if (!isGL() || !running.sync) return;
+  const [run, pr] = await Promise.all([gh().run(started.id), gh().progress(started.id)]);
+  if (!running.sync) return;
+  running.sync.stages = parseStages({
+    run, job: pr.job, log: pr.log,
+    cardLabel: (n) => state.cards.find((c) => String(c.slot) === String(n))?.label || "כרטיס " + n,
+    mailLabel: (n) => state.mails.find((m) => String(m.slot) === String(n))?.address || "תיבה " + n,
+  });
+  running.sync.jobUrl = pr.job?.web_url || "";
+  running.sync.createdAt = run.created_at;
+  render();
+}
+
+async function watchProgress(started) {
+  if (!isGL() || !started?.id) return;
+  while (running.sync && state) {
+    await refreshProgress(started).catch(() => {});
+    await new Promise((r) => setTimeout(r, 5000));
+  }
+}
+
+function stagesHtml(steps, live) {
+  if (!steps?.length) return "";
+  const total = steps.reduce((a, s) => a + s.sec, 0);
+  return `<ol class="stages">${steps
+    .map((st) => {
+      const cur = live && !st.end;
+      const res = st.result ? (st.result.startsWith("ok") ? ` <span class="tag ok">הצליח</span>` : ` <span class="tag bad">${esc(st.result)}</span>`) : "";
+      return `<li class="${cur ? "cur" : "done"}${st.otp && cur ? " otp" : ""}"><span class="ico">${cur ? "●" : "✓"}</span><span class="grow">${esc(st.label)}${res}</span><span class="t" dir="ltr">${mmss(st.sec)}</span></li>`;
+    })
+    .join("")}</ol><p class="muted">זמן כולל: <span dir="ltr">${mmss(total)}</span> · הזמנים נלקחים מיומן הריצה האמיתי ב-GitLab</p>`;
 }
 
 // ------------------------------------------------------------------ one-time code from the bank, while a sync runs
@@ -568,7 +654,8 @@ function syncPanel() {
   const ls = state.lastSync;
   const r = running.sync;
   return `<section class="panel"><div class="flex"><h2 class="grow">סנכרון</h2>${r ? "" : btn("סנכרן עכשיו", "sync", "", "primary")}</div>
-    ${r ? `<p>הסנכרון ${r.status === "in_progress" ? "רץ ב-" + SVC() : r.status === "queued" ? "ממתין בתור ב-" + SVC() : "מופעל"}… בדרך כלל 3–10 דקות. אפשר להמשיך להשתמש באפליקציה.</p><div class="progress"><i></i></div>` : ""}
+    ${r ? (r.stages ? `<p>הסנכרון רץ. כך הוא מתקדם כרגע:</p>${stagesHtml(r.stages, true)}${r.jobUrl ? `<p><a href="${esc(r.jobUrl)}" target="_blank" rel="noopener">היומן המלא ב-GitLab</a></p>` : ""}` : `<p>הסנכרון ${r.status === "in_progress" ? "רץ ב-" + SVC() : r.status === "queued" ? "ממתין בתור ב-" + SVC() : "מופעל"}…</p><div class="progress"><i></i></div>`) : ""}
+    ${!r && state.lastRunStages ? `<details><summary>שלבי הסנכרון האחרון</summary>${stagesHtml(state.lastRunStages, false)}</details>` : ""}
     ${syncError ? `<p class="notice bad">${esc(syncError)}${state.lastRunUrl ? ` <a href="${esc(state.lastRunUrl)}" target="_blank" rel="noopener">ליומן הריצה</a>` : ""}</p>` : ""}
     ${ls ? `<dl class="kv"><dt>עדכון אחרון</dt><dd>${esc(when(ls.at))}</dd><dt>כרטיסים</dt><dd>${ls.cardsOk}/${ls.cards} תקינים</dd><dt>תיבות דואר</dt><dd>${ls.mailsOk}/${ls.mails} תקינות</dd></dl>` : `<p class="muted">עדיין לא בוצע סנכרון. סנכרון אוטומטי רץ כל בוקר.</p>`}
     ${sync && (sync.cards.some((c) => !c.ok) || sync.mails.some((m) => m.ok === false)) ? `<p class="notice warn">יש חשבונות עם שגיאה. ${btn("לפרטים", "accounts", "", "ghost small")}</p>` : ""}
@@ -696,7 +783,7 @@ function settings() {
     `<section class="panel"><h2>פרטיות</h2><p>הנתונים בטלפון מוצפנים בסיסמת הכספת. הכספת ננעלת אוטומטית אחרי 10 דקות ללא פעילות. נתוני הסנכרון נשמרים במאגר הפרטי רק כקובץ מוצפן.</p>
       <div class="flex">${btn("נעילה עכשיו", "lock", "", "primary")}${btn("גיבוי מנויים (ללא סודות)", "export", "", "ghost")}${btn("ייבוא מהגרסה הקודמת", "import", "", "ghost")}</div></section>` +
     `<section class="panel"><h2>מחיקה</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-" + SVC(), "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
-    `<p class="muted">Subvault 3.3.0 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
+    `<p class="muted">Subvault 3.4.0 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
   );
 }
 
