@@ -316,6 +316,7 @@ async function syncNow() {
   running.sync = { status: "dispatching", url: "" };
   render();
   try {
+    await ensureGitLabCode();
     const started = await gh().dispatch("sync.yml", state.gh.branch);
     log("סנכרון", "הופעל ידנית");
     const run = await waitForRun("sync.yml", t0, (r) => !started?.id || r.id === started.id, (s) => {
@@ -351,6 +352,19 @@ async function syncNow() {
   }
 }
 
+/** GitLab: if the app carries newer sync code than the project, upload it first (one commit). */
+async function ensureGitLabCode() {
+  if (!isGL()) return;
+  const r = await fetch("./gitlab-bundle.json", { cache: "no-store" }).catch(() => null);
+  if (!r || !r.ok) return;
+  const bundle = await r.json();
+  if (bundle.version === state.gh.bundle) return;
+  await bootstrap(state.gh.token, bundle);
+  state.gh.bundle = bundle.version;
+  log("GitLab", "קוד הסנכרון עודכן לגרסה " + bundle.version);
+  await save();
+}
+
 /** Polls workflow runs created after t0 until one matches and completes (max 40 min). */
 async function waitForRun(file, t0, match, onStatus, runId = null) {
   const deadline = t0 + 40 * 60 * 1000;
@@ -374,6 +388,7 @@ async function dispatchCancel(sub, { slot, to, name, account }) {
   const ref = uid();
   const t0 = Date.now();
   const entry = { ref, subId: sub.id, slot, to, service: sub.name, at: new Date().toISOString(), status: "dispatched" };
+  await ensureGitLabCode();
   const started = await gh().dispatch("cancel.yml", state.gh.branch, { ref, slot: String(slot), to, service: sub.name.slice(0, 100), name: name || "", account: account || "" });
   if (started?.id) entry.runId = started.id;
   state.outbox.unshift(entry);
