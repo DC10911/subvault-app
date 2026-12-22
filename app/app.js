@@ -336,7 +336,10 @@ async function syncNow() {
       state.lastRunUrl = run.html_url;
     }
   } catch (e) {
-    syncError = e.message + (e.hint ? " — " + e.hint : "");
+    state.lastRunUrl = "";
+    syncError = /identity verification/i.test(e.message)
+      ? "GitLab עדיין לא מאפשר הרצה כי חסר אימות זהות בחשבון. פתח את gitlab.com/-/identity_verification, השלם את האימות, וחזור ללחוץ ״סנכרן עכשיו״. הפרטים שלך כבר שמורים."
+      : e.message + (e.hint ? " — " + e.hint : "");
     toast("הפעלת הסנכרון נכשלה");
   } finally {
     running.sync = null;
