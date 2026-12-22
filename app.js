@@ -11,6 +11,7 @@ const IDLE_LOCK_MS = 10 * 60 * 1000;
 
 // ------------------------------------------------------------------ state
 let state = null; // decrypted vault content (null = locked)
+let reloading = false;
 let page = "home";
 let sync = null; // decrypted sync result (memory only)
 let syncError = null;
@@ -225,6 +226,7 @@ function afterUnlock() {
   if (state.gh && state.dataKey) {
     loadData();
     resumeOutbox();
+    ensureGitLabCode().catch(() => {}); // fix the project's sync code as soon as the app opens
   }
 }
 
@@ -332,7 +334,7 @@ async function syncNow() {
         run.conclusion === "startup_failure"
           ? "GitHub לא הפעיל את הבדיקה כי חשבון ה-GitHub שלך חסום בגלל בעיית חיוב. עבור ל-GitLab בהגדרות → החלפת חיבור."
           : isGL()
-            ? "ריצת הסנכרון ב-GitLab נכשלה. אם זו הריצה הראשונה, ודא שהשלמת אימות זהות ב-GitLab (gitlab.com/-/identity_verification). אחרת פתח את יומן הריצה."
+            ? "ריצת הסנכרון ב-GitLab נכשלה. פתח את יומן הריצה וצלם את השורות האחרונות."
             : `ריצת הסנכרון הסתיימה ב-${run.conclusion}. אפשר לראות את היומן ב-GitHub.`;
       state.lastRunUrl = run.html_url;
     }
@@ -353,12 +355,22 @@ async function syncNow() {
 }
 
 /** GitLab: if the app carries newer sync code than the project, upload it first (one commit). */
-async function ensureGitLabCode() {
+let codeCheck = null;
+function ensureGitLabCode() {
+  codeCheck ??= ensureGitLabCodeOnce().finally(() => (codeCheck = null));
+  return codeCheck;
+}
+async function ensureGitLabCodeOnce() {
   if (!isGL()) return;
   const r = await fetch("./gitlab-bundle.json", { cache: "no-store" }).catch(() => null);
   if (!r || !r.ok) return;
   const bundle = await r.json();
-  if (bundle.version === state.gh.bundle) return;
+  // compare with the code actually in the project, not only with what this phone remembers
+  const live = await gh().call(`/projects/${encodeURIComponent(state.gh.projectId)}/repository/files/.subvault-version/raw?ref=${encodeURIComponent(state.gh.branch)}`, { raw: true, allow404: true }).catch(() => null);
+  if (live && live.trim() === bundle.version) {
+    state.gh.bundle = bundle.version;
+    return;
+  }
   await bootstrap(state.gh.token, bundle);
   state.gh.bundle = bundle.version;
   log("GitLab", "קוד הסנכרון עודכן לגרסה " + bundle.version);
@@ -636,7 +648,7 @@ function settings() {
     `<section class="panel"><h2>פרטיות</h2><p>הנתונים בטלפון מוצפנים בסיסמת הכספת. הכספת ננעלת אוטומטית אחרי 10 דקות ללא פעילות. נתוני הסנכרון נשמרים במאגר הפרטי רק כקובץ מוצפן.</p>
       <div class="flex">${btn("נעילה עכשיו", "lock", "", "primary")}${btn("גיבוי מנויים (ללא סודות)", "export", "", "ghost")}${btn("ייבוא מהגרסה הקודמת", "import", "", "ghost")}</div></section>` +
     `<section class="panel"><h2>מחיקה</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-" + SVC(), "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
-    `<p class="muted">Subvault 3.0 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
+    `<p class="muted">Subvault 3.2.3 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
   );
 }
 
@@ -1074,5 +1086,14 @@ document.addEventListener("click", async (e) => {
 });
 
 // ------------------------------------------------------------------ boot
-if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});
+if ("serviceWorker" in navigator && location.protocol === "https:") {
+  // a new version takes over by itself: reload once so the phone never keeps running old code
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (hadController && !running.sync && !reloading) { reloading = true; location.reload(); }
+  });
+  navigator.serviceWorker.register("sw.js").then((reg) => {
+    document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && reg.update().catch(() => {}));
+  }).catch(() => {});
+}
 showLock();
