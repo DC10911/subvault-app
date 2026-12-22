@@ -35,15 +35,20 @@ export function glClient({ owner, repo, token, projectId }, fetchFn = (...a) => 
 
   async function call(path, { method = "GET", body, raw = false, allow404 = false } = {}) {
     let r;
-    try {
-      r = await fetchFn(path.startsWith("http") ? path : API + path, {
-        method,
-        cache: "no-store",
-        headers: { "PRIVATE-TOKEN": token, ...(body ? { "Content-Type": "application/json" } : {}) },
-        body: body ? JSON.stringify(body) : undefined,
-      });
-    } catch {
-      throw new GitLabError(0, "אין חיבור לאינטרנט או ש-GitLab לא זמין");
+    for (let attempt = 0; ; attempt++) {
+      try {
+        r = await fetchFn(path.startsWith("http") ? path : API + path, {
+          method,
+          cache: "no-store",
+          headers: { "PRIVATE-TOKEN": token, ...(body ? { "Content-Type": "application/json" } : {}) },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        break;
+      } catch {
+        // reads are safe to repeat; a write is not repeated blindly (it may have reached GitLab)
+        if (method !== "GET" || attempt >= 2) throw new GitLabError(0, "אין חיבור לאינטרנט או ש-GitLab לא זמין");
+        await new Promise((res) => setTimeout(res, 1500 * (attempt + 1)));
+      }
     }
     if (allow404 && r.status === 404) return null;
     if (r.status === 204) return true;

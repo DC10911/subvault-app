@@ -230,6 +230,7 @@ function afterUnlock() {
     loadData();
     resumeOutbox();
     ensureGitLabCode().catch(() => {}); // fix the project's sync code as soon as the app opens
+    syncNow({ resumeOnly: true }); // a sync started earlier keeps running in the cloud: show it again
   }
 }
 
@@ -312,7 +313,8 @@ function candidates() {
 }
 
 // ------------------------------------------------------------------ cloud runs (GitLab CI / GitHub Actions): sync
-async function syncNow() {
+async function syncNow({ resumeOnly = false } = {}) {
+  if (resumeOnly && (running.sync || !isGL())) return;
   if (running.sync) {
     running.again = true; // re-check after the current run, so a just-added account is included
     return toast("בדיקה כבר רצה. אריץ שוב כשתסתיים");
@@ -321,7 +323,7 @@ async function syncNow() {
   running.sync = { status: "dispatching", url: "" };
   render();
   try {
-    await ensureGitLabCode();
+    if (!resumeOnly) await ensureGitLabCode();
     let started = null;
     if (isGL()) {
       // an unfinished sync holds the project's run lock, so a new one would only wait behind it:
@@ -329,16 +331,21 @@ async function syncNow() {
       const act = await gh().activeRuns("sync.yml").catch(() => []);
       for (const r of act) {
         if (!started && Date.now() - Date.parse(r.created_at) < 25 * 60 * 1000) started = r;
-        else await gh().cancelRun(r.id).catch(() => {});
+        else if (!resumeOnly) await gh().cancelRun(r.id).catch(() => {});
       }
-      if (started) log("סנכרון", "ממשיך לעקוב אחרי סנכרון שכבר רץ");
+      if (started && !resumeOnly) log("סנכרון", "ממשיך לעקוב אחרי סנכרון שכבר רץ");
+    }
+    if (!started && resumeOnly) {
+      running.sync = null;
+      render();
+      return;
     }
     if (!started) started = await gh().dispatch("sync.yml", state.gh.branch);
     running.sync = { status: started.status || "queued", url: started.html_url || "", runId: started.id, createdAt: started.created_at };
     render();
     watchOtp();
     watchProgress(started);
-    log("סנכרון", "הופעל ידנית");
+    if (!resumeOnly) log("סנכרון", "הופעל ידנית");
     const run = await waitForRun("sync.yml", t0, (r) => !started?.id || r.id === started.id, (s) => {
       running.sync = { ...running.sync, ...s };
       render();
@@ -527,12 +534,23 @@ async function ensureGitLabCodeOnce() {
 /** Polls workflow runs created after t0 until one matches and completes (max 40 min). */
 async function waitForRun(file, t0, match, onStatus, runId = null) {
   const deadline = t0 + 40 * 60 * 1000;
-  let run = null;
+  let run = null, offlineSince = 0;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, run ? 10000 : 4000));
     if (!state) throw new Error("locked");
     // GitLab returns the new pipeline on dispatch, so it is polled directly by id
-    const runs = runId && isGL() ? [await gh().run(runId)] : await gh().runs(file, 15);
+    let runs;
+    try {
+      runs = runId && isGL() ? [await gh().run(runId)] : await gh().runs(file, 15);
+      offlineSince = 0;
+    } catch (e) {
+      if (e.status !== 0) throw e; // a real answer from the server (401, 404 ...) is reported
+      offlineSince ||= Date.now(); // no connection for a moment: keep waiting, the run continues in the cloud
+      if (Date.now() - offlineSince > 10 * 60 * 1000) throw e;
+      onStatus?.({ offline: true });
+      continue;
+    }
+    onStatus?.({ offline: false });
     run = runs.find((r) => (runId ? r.id === runId : Date.parse(r.created_at) >= t0 - 90000 && r.event === "workflow_dispatch" && match(r))) || null;
     if (run) {
       onStatus?.({ status: run.status, url: run.html_url });
@@ -667,7 +685,7 @@ function syncPanel() {
   const ls = state.lastSync;
   const r = running.sync;
   return `<section class="panel"><div class="flex"><h2 class="grow">סנכרון</h2>${r ? "" : btn("סנכרן עכשיו", "sync", "", "primary")}</div>
-    ${r ? (r.stages ? `<p>הסנכרון רץ. כך הוא מתקדם כרגע:</p>${stagesHtml(r.stages, true)}${r.tail ? `<details open><summary>מה כתוב עכשיו ביומן הריצה</summary><pre class="logtail" dir="ltr">${esc(r.tail)}</pre></details>` : ""}${r.jobUrl ? `<p><a href="${esc(r.jobUrl)}" target="_blank" rel="noopener">היומן המלא ב-GitLab</a></p>` : ""}` : `<p>הסנכרון ${r.status === "in_progress" ? "רץ ב-" + SVC() : r.status === "queued" ? "ממתין בתור ב-" + SVC() : "מופעל"}…</p><div class="progress"><i></i></div>`) : ""}
+    ${r?.offline ? `<p class="notice warn">אין כרגע חיבור לאינטרנט בטלפון. הסנכרון ממשיך לרוץ בענן, והתצוגה תתעדכן כשהחיבור יחזור.</p>` : ""}${r ? (r.stages ? `<p>הסנכרון רץ. כך הוא מתקדם כרגע:</p>${stagesHtml(r.stages, true)}${r.tail ? `<details open><summary>מה כתוב עכשיו ביומן הריצה</summary><pre class="logtail" dir="ltr">${esc(r.tail)}</pre></details>` : ""}${r.jobUrl ? `<p><a href="${esc(r.jobUrl)}" target="_blank" rel="noopener">היומן המלא ב-GitLab</a></p>` : ""}` : `<p>הסנכרון ${r.status === "in_progress" ? "רץ ב-" + SVC() : r.status === "queued" ? "ממתין בתור ב-" + SVC() : "מופעל"}…</p><div class="progress"><i></i></div>`) : ""}
     ${!r && state.lastRunStages ? `<details><summary>שלבי הסנכרון האחרון</summary>${stagesHtml(state.lastRunStages, false)}</details>` : ""}
     ${syncError ? `<p class="notice bad">${esc(syncError)}${state.lastRunUrl ? ` <a href="${esc(state.lastRunUrl)}" target="_blank" rel="noopener">ליומן הריצה</a>` : ""}</p>` : ""}
     ${ls ? `<dl class="kv"><dt>עדכון אחרון</dt><dd>${esc(when(ls.at))}</dd><dt>כרטיסים</dt><dd>${ls.cardsOk}/${ls.cards} תקינים</dd><dt>תיבות דואר</dt><dd>${ls.mailsOk}/${ls.mails} תקינות</dd></dl>` : `<p class="muted">עדיין לא בוצע סנכרון. סנכרון אוטומטי רץ כל בוקר.</p>`}
@@ -796,7 +814,7 @@ function settings() {
     `<section class="panel"><h2>פרטיות</h2><p>הנתונים בטלפון מוצפנים בסיסמת הכספת. הכספת ננעלת אוטומטית אחרי 10 דקות ללא פעילות. נתוני הסנכרון נשמרים במאגר הפרטי רק כקובץ מוצפן.</p>
       <div class="flex">${btn("נעילה עכשיו", "lock", "", "primary")}${btn("גיבוי מנויים (ללא סודות)", "export", "", "ghost")}${btn("ייבוא מהגרסה הקודמת", "import", "", "ghost")}</div></section>` +
     `<section class="panel"><h2>מחיקה</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-" + SVC(), "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
-    `<p class="muted">Subvault 3.4.1 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
+    `<p class="muted">Subvault 3.4.2 · קוד פתוח · <a href="https://github.com/eshaham/israeli-bank-scrapers" target="_blank" rel="noopener">israeli-bank-scrapers</a></p>`
   );
 }
 
