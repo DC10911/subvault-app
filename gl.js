@@ -93,6 +93,11 @@ export function glClient({ owner, repo, token, projectId }, fetchFn = (...a) => 
         return call(`/projects/${pid()}/variables`, { method: "POST", body: { key: name, value: v, masked: true, raw: true, protected: false } });
       }
     },
+    /** Short-lived masked (not hidden) variable the running sync reads once and deletes: the encrypted bank code. */
+    async putOtp(name, value) {
+      if (!/^SV_OTP_[A-F0-9]{8}$/.test(name)) throw new Error("bad otp name");
+      return call(`/projects/${pid()}/variables`, { method: "POST", body: { key: name, value: encodeValue(value), masked: true, raw: true, protected: false } });
+    },
     async deleteSecret(name) {
       if (!/^SV_[A-Z0-9_]+$/.test(name)) throw new Error("bad secret name");
       return call(`/projects/${pid()}/variables/${name}`, { method: "DELETE", allow404: true });
