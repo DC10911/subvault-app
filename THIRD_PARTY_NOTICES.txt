@@ -1,0 +1,118 @@
+THIRD-PARTY NOTICES — Subvault
+==============================
+Subvault uses the open-source components below. Each remains under its own license, by its own authors.
+Generated from the installed dependency tree (license-checker) on 2026-12-23.
+
+A. Shipped inside the web app (browser)
+---------------------------------------
+- TweetNaCl.js 1.0.3 (app/vendor/nacl-fast.min.js) — Unlicense (public domain). https://github.com/dchest/tweetnacl-js
+- blakejs blake2b (app/vendor/blake2b.js) — MIT. Copyright (c) the blakejs authors. https://github.com/dcposch/blakejs
+
+B. Installed by the cloud sync job (npm, not shipped in this repository)
+-----------------------------------------------------------------------
+- @pinojs/redact@0.4.0 — MIT — https://github.com/pinojs/redact
+- @puppeteer/browsers@3.3.3 — Apache-2.0 — https://github.com/puppeteer/puppeteer.git#main
+- @selderee/plugin-htmlparser2@0.12.0 — MIT — https://github.com/mxxii/selderee
+- @zone-eu/mailsplit@5.4.32 — (MIT OR EUPL-1.1+) — https://github.com/zone-eu/mailsplit
+- ansi-regex@6.6.0 — MIT — https://github.com/chalk/ansi-regex
+- ansi-styles@6.2.3 — MIT — https://github.com/chalk/ansi-styles
+- atomic-sleep@1.0.0 — MIT — https://github.com/davidmarkclements/atomic-sleep
+- chromium-bidi@157.0.8090-0 — Apache-2.0 — https://github.com/GoogleChromeLabs/chromium-bidi
+- cliui@9.0.1 — ISC — https://github.com/yargs/cliui
+- debug@4.4.3 — MIT — https://github.com/debug-js/debug
+- deepmerge-ts@8.0.3 — BSD-3-Clause — https://github.com/RebeccaStevens/deepmerge-ts
+- devtools-protocol@0.0.1756183 — BSD-3-Clause — https://github.com/ChromeDevTools/devtools-protocol
+- dom-serializer@2.0.0 — MIT — https://github.com/cheeriojs/dom-serializer
+- dom-serializer@3.2.0 — MIT — https://github.com/cheeriojs/dom-serializer
+- domelementtype@2.3.0 — BSD-2-Clause — https://github.com/fb55/domelementtype
+- domelementtype@3.0.0 — BSD-2-Clause — https://github.com/fb55/domelementtype
+- domhandler@5.0.3 — BSD-2-Clause — https://github.com/fb55/domhandler
+- domhandler@6.0.1 — BSD-2-Clause — https://github.com/fb55/domhandler
+- domutils@4.1.2 — BSD-2-Clause — https://github.com/fb55/domutils
+- emoji-regex@10.6.0 — MIT — https://github.com/mathiasbynens/emoji-regex
+- encoding-japanese@2.5.0 — MIT — https://github.com/polygonplanet/encoding.js
+- entities@4.5.0 — BSD-2-Clause — https://github.com/fb55/entities
+- entities@8.1.0 — BSD-2-Clause — https://github.com/fb55/entities
+- entities@9.0.0 — BSD-2-Clause — https://github.com/fb55/entities
+- escalade@3.2.0 — MIT — https://github.com/lukeed/escalade
+- get-caller-file@2.0.5 — ISC — https://github.com/stefanpenner/get-caller-file
+- get-east-asian-width@1.7.0 — MIT — https://github.com/sindresorhus/get-east-asian-width
+- he@1.2.0 — MIT — https://github.com/mathiasbynens/he
+- html-to-text@10.0.1 — MIT — https://github.com/html-to-text/node-html-to-text
+- htmlparser2@12.0.0 — MIT — https://github.com/fb55/htmlparser2
+- iconv-lite@0.7.3 — MIT — https://github.com/pillarjs/iconv-lite
+- imapflow@2.15.1 — MIT — https://github.com/postalsys/imapflow
+- ip-address@10.7.7 — MIT — https://github.com/beaugunderson/ip-address
+- israeli-bank-scrapers@6.13.3 — MIT — https://github.com/eshaham/israeli-bank-scrapers
+- leac@0.7.0 — MIT — https://github.com/mxxii/leac
+- libbase64@1.4.1 — MIT — https://github.com/nodemailer/libbase64
+- libmime@5.6.5 — MIT — https://github.com/nodemailer/libmime
+- libqp@3.0.2 — MIT — https://github.com/nodemailer/libqp
+- lilconfig@3.1.5 — MIT — https://github.com/antonk52/lilconfig
+- linkify-it@6.1.2 — MIT — https://github.com/markdown-it/linkify-it
+- mailparser@3.15.7 — MIT — https://github.com/nodemailer/mailparser
+- mitt@3.0.1 — MIT — https://github.com/developit/mitt
+- modern-tar@0.8.7 — MIT — https://github.com/ayuhito/modern-tar
+- module name — license — repository
+- moment-timezone@0.5.48 — MIT — https://github.com/moment/moment-timezone
+- moment@2.31.0 — MIT — https://github.com/moment/moment
+- ms@2.1.3 — MIT — https://github.com/vercel/ms
+- nodemailer@10.6.10 — MIT-0 — https://github.com/nodemailer/nodemailer
+- on-exit-leak-free@2.1.2 — MIT — https://github.com/mcollina/on-exit-or-gc
+- parseley@0.13.1 — MIT — https://github.com/mxxii/parseley
+- peberminta@0.10.0 — MIT — https://github.com/mxxii/peberminta
+- pino-abstract-transport@3.0.0 — MIT — https://github.com/pinojs/pino-abstract-transport
+- pino-std-serializers@7.1.0 — MIT — https://github.com/pinojs/pino-std-serializers
+- pino@10.3.1 — MIT — https://github.com/pinojs/pino
+- process-warning@5.1.1 — MIT — https://github.com/fastify/process-warning
+- punycode.js@2.3.1 — MIT — https://github.com/mathiasbynens/punycode.js
+- puppeteer-core@26.3.0 — Apache-2.0 — https://github.com/puppeteer/puppeteer.git#main
+- puppeteer@26.3.0 — Apache-2.0 — https://github.com/puppeteer/puppeteer.git#main
+- quick-format-unescaped@4.0.4 — MIT — https://github.com/davidmarkclements/quick-format
+- real-require@0.2.0 — MIT — https://github.com/pinojs/real-require
+- real-require@1.0.0 — MIT — https://github.com/pinojs/real-require
+- safe-stable-stringify@2.5.0 — MIT — https://github.com/BridgeAR/safe-stable-stringify
+- safer-buffer@2.1.2 — MIT — https://github.com/ChALkeR/safer-buffer
+- selderee@0.12.0 — MIT — https://github.com/mxxii/selderee
+- smart-buffer@4.2.0 — MIT — https://github.com/JoshGlazebrook/smart-buffer
+- socks@2.8.11 — MIT — https://github.com/JoshGlazebrook/socks
+- sonic-boom@4.2.1 — MIT — https://github.com/pinojs/sonic-boom
+- split2@4.2.0 — ISC — https://github.com/mcollina/split2
+- string-width@7.2.0 — MIT — https://github.com/sindresorhus/string-width
+- string-width@8.3.0 — MIT — https://github.com/sindresorhus/string-width
+- strip-ansi@7.2.0 — MIT — https://github.com/chalk/strip-ansi
+- thread-stream@4.2.1 — MIT — https://github.com/mcollina/thread-stream
+- tlds@1.261.0 — MIT — https://github.com/stephenmathieson/node-tlds
+- typed-query-selector@2.12.4 — MIT — https://github.com/g-plane/typed-query-selector
+- uc.micro@3.0.0 — MIT — https://github.com/markdown-it/uc.micro
+- webdriver-bidi-protocol@1.0.2 — Apache-2.0 — https://github.com/GoogleChromeLabs/webdriver-bidi-protocol
+- wrap-ansi@9.0.2 — MIT — https://github.com/chalk/wrap-ansi
+- ws@8.23.4 — MIT — https://github.com/websockets/ws
+- y18n@5.0.8 — ISC — https://github.com/yargs/y18n
+- yargs-parser@22.0.1 — ISC — https://github.com/yargs/yargs-parser
+- yargs@18.2.1 — MIT — https://github.com/yargs/yargs
+- zod@4.6.7 — MIT — https://github.com/colinhacks/zod
+
+C. License texts
+----------------
+MIT License (applies to every component marked MIT above, each with its own copyright holder):
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+Apache License 2.0 (puppeteer and others marked Apache-2.0): https://www.apache.org/licenses/LICENSE-2.0
+BSD-2-Clause / BSD-3-Clause: https://opensource.org/license/bsd-2-clause , https://opensource.org/license/bsd-3-clause
+ISC: https://opensource.org/license/isc-license-txt
+MIT-0 (nodemailer): https://opensource.org/license/mit-0
+Unlicense (TweetNaCl.js): https://unlicense.org

@@ -44,6 +44,22 @@ export async function open(pass) {
   return data;
 }
 
+/** Re-encrypts the vault under a new passphrase (new salt). The old passphrase is checked first. */
+export async function changePass(oldPass, newPass, state) {
+  if (typeof newPass !== "string" || newPass.length < 12) throw new Error("סיסמת כספת חייבת להכיל 12 תווים לפחות");
+  const rec = JSON.parse(localStorage.getItem(STORE));
+  const k = await derive(oldPass, unb64(rec.kdf.salt), rec.kdf.iter);
+  try {
+    await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(rec.iv), additionalData: AAD }, k, unb64(rec.ct));
+  } catch {
+    throw new Error("הסיסמה הנוכחית שגויה");
+  }
+  await writing.catch(() => {});
+  salt = crypto.getRandomValues(new Uint8Array(16));
+  key = await derive(newPass, salt);
+  return save(state);
+}
+
 export function save(state) {
   if (!key) return Promise.reject(new Error("locked"));
   const bytes = new TextEncoder().encode(JSON.stringify(state));

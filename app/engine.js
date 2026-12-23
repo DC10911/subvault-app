@@ -186,9 +186,17 @@
       .filter((t) => t && t.status === "completed" && t.type !== "installments" && !t.installments && typeof t.description === "string" && t.description.trim())
       .map((t) => {
         const useOriginal = currencies.includes(t.originalCurrency) && t.originalAmount < 0;
+        const desc = t.description.trim().slice(0, 120);
+        const memo = typeof t.memo === "string" ? t.memo.trim().slice(0, 200) : "";
+        // Bank Hapoalim puts the real payee of a standing order / transfer in the memo: "לטובת: X. עבור: Y."
+        // (format verified in the caspion project's tests and in israeli-bank-scrapers' hapoalim converter)
+        const payee = /^לטובת:?\s*([^.]{2,80})\./.exec(memo);
+        const generic = /^(הוראת[-\s]?קבע|הו["״]?ק|חיוב לפי הרשאה|הרשאה לחיוב|העב['׳]?|העברה|הע\.)/.test(desc);
         return {
           date: String(t.date).slice(0, 10),
-          merchant: t.description.trim().slice(0, 120),
+          merchant: generic && payee ? payee[1].trim() : desc,
+          desc,
+          memo,
           amount: Math.round(-(useOriginal ? t.originalAmount : t.chargedAmount) * 100) / 100,
           currency: useOriginal ? t.originalCurrency : t.chargedCurrency || "ILS",
           charged: Math.round(-t.chargedAmount * 100) / 100,

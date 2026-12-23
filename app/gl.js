@@ -106,6 +106,18 @@ export function glClient({ owner, repo, token, projectId }, fetchFn = (...a) => 
       if (!/^SV_OTP_[A-F0-9]{8}$/.test(name)) throw new Error("bad otp name");
       return call(`/projects/${pid()}/variables`, { method: "POST", body: { key: name, value: encodeValue(value), masked: true, raw: true, protected: false } });
     },
+    async removeSchedules() {
+      const list = await call(`/projects/${pid()}/pipeline_schedules?per_page=100`);
+      for (const x of list) if (x.description === "subvault daily") await call(`/projects/${pid()}/pipeline_schedules/${x.id}`, { method: "DELETE", allow404: true });
+    },
+    /** The token's own record: name, scopes, expiry (GET /personal_access_tokens/self). */
+    tokenInfo() {
+      return call(`/personal_access_tokens/self`);
+    },
+    /** Revokes the token itself at GitLab. After this every copy of it (phone, project variable) is dead. */
+    revokeToken() {
+      return call(`/personal_access_tokens/self`, { method: "DELETE" });
+    },
     async deleteSecret(name) {
       if (!/^SV_[A-Z0-9_]+$/.test(name)) throw new Error("bad secret name");
       return call(`/projects/${pid()}/variables/${name}`, { method: "DELETE", allow404: true });
