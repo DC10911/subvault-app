@@ -505,6 +505,10 @@ async function watchOtp() {
       const req = await vault.openEnvelope(env, state.dataKey, "otp").catch(() => null);
       if (!req || otpSeen.has(req.id) || Date.now() - Date.parse(req.at) > 5 * 60 * 1000) continue;
       otpSeen.add(req.id);
+      if (verifying && verifying.slot === req.slot) {
+        verifying = { ...verifying, phase: "code", sms: true };
+        render();
+      }
       otpDialog(req);
     }
   } finally {
@@ -529,6 +533,7 @@ function otpDialog(req) {
       const sealed = await vault.sealEnvelope({ code, id: req.id, at: new Date().toISOString() }, state.dataKey, "otp-answer");
       await gh().putOtp("SV_OTP_" + req.id, JSON.stringify(sealed));
       log(req.label, "קוד אימות נשלח לסנכרון");
+      if (verifying && verifying.slot === req.slot) verifying = { ...verifying, phase: "done" };
       close();
       toast("הקוד נשלח. הסנכרון ממשיך…");
     },
@@ -820,6 +825,7 @@ function home() {
   return (
     (!state.gh || !state.dataKey ? `<p class="notice warn">ההגדרה לא הושלמה. ${btn("להמשך הגדרה", "setup", "", "primary small")}</p>` : "") +
     codeUpdatePanel() +
+    verifyPanel() +
     `<div class="hero"><div class="flex"><span class="grow">עלות חודשית משוערת</span>${btn("פירוט", "subs")}</div><strong>${esc(sum(a))}</strong>
       <div class="stats"><span><b>${a.length}</b>במעקב</span><span><b>${c.length}</b>לבדיקה</span><span><b>${state.subs.filter((s) => s.status === "requested").length}</b>בתהליך ביטול</span></div></div>` +
     alerts() +
@@ -941,10 +947,58 @@ function subs() {
   );
 }
 
+/** Live verification of a just-saved account: real login (with the company's SMS code when it asks) → verified / failed. */
+let verifying = null;
+function verifyPanel() {
+  const v = verifying;
+  if (!v) return "";
+  const card = state.cards.find((c) => c.slot === v.slot);
+  if (!card) return "";
+  const name = COMPANIES[card.company]?.name || card.label;
+  const steps = [
+    ["start", `מתחבר לאתר של ${name} בענן`],
+    ...(v.sms ? [["code", `${name} שולחת לך קוד SMS · הזן אותו בחלון שנפתח`]] : []),
+    ["done", "כניסה אמיתית לחשבון ושליפת החיובים"],
+  ];
+  const order = ["start", "code", "done"];
+  const at = order.indexOf(v.phase === "ok" || v.phase === "fail" ? "done" : v.phase);
+  const body =
+    v.phase === "ok"
+      ? `<p class="notice ok"><b>החיבור ל${esc(name)} אומת${v.by === "sms" ? " בקוד SMS שכאל שלחה לך" : ""}.</b> נכנסנו לחשבון באמת ונשלפו ${v.count} חיובים${v.cards ? " מ-" + v.cards + " כרטיסים" : ""}.</p>`
+      : v.phase === "fail"
+        ? `<p class="notice bad"><b>האימות נכשל.</b> ${esc(v.msg || "")}</p><div class="flex">${btn("שליחת קוד חדש ואימות מחדש", "verifycard", v.slot, "primary small")}${btn("עדכון פרטים", "editcard", v.slot, "ghost small")}</div>`
+        : `<ol class="stages">${steps.map(([k, l], i) => `<li class="${order.indexOf(k) === at ? (k === "code" ? "otp cur" : "cur") : ""}"><span class="ico">${order.indexOf(k) < at ? "✓" : order.indexOf(k) === at ? "●" : "○"}</span>${esc(l)}</li>`).join("")}</ol>
+           <small class="muted">החשבון יסומן "מאומת" רק אחרי שהכניסה עם הקוד תצליח.</small>`;
+  return `<section class="panel" id="verifyPanel"><div class="flex"><h2 class="grow">אימות החיבור · ${esc(card.label)}</h2>${v.phase === "ok" || v.phase === "fail" ? btn("סגירה", "verifyclose", "", "ghost small") : ""}</div>${body}</section>`;
+}
+async function verifyCard(slot) {
+  const card = state.cards.find((c) => c.slot === slot);
+  if (!card || !isGL()) return syncNow({ only: "card:" + slot });
+  verifying = { slot, phase: "start", sms: card.company === "visaCal" && card.method === "quick", since: Date.now() };
+  render();
+  await syncNow({ only: "card:" + slot });
+  const r = sync?.cards.find((c) => c.slot === slot);
+  if (!verifying || verifying.slot !== slot) return;
+  const fresh = r && Date.parse(r.checkedAt) >= verifying.since - 60 * 1000;
+  if (fresh && r.ok) {
+    verifying = { ...verifying, phase: "ok", by: r.verifiedBy, count: r.txns.length, cards: (r.accounts || []).length };
+    log(card.label, r.verifiedBy === "sms" ? "החיבור אומת בכניסה אמיתית עם קוד SMS" : "החיבור אומת בכניסה אמיתית");
+  } else {
+    const msg = !fresh ? syncError || "הבדיקה לא הסתיימה. נסה שוב." : (verifying.sms && r.errorType === "INVALID_PASSWORD" ? "כאל דחתה את תעודת הזהות או את 4 הספרות (לא נשלח קוד). בדוק שהספרות הן של כרטיס פעיל שלך בכאל ועדכן פרטים." : CARD_ERRORS[r.errorType]) || "שגיאה: " + (r.errorMessage || r.errorType);
+    verifying = { ...verifying, phase: "fail", msg };
+    log(card.label, "האימות נכשל: " + msg);
+  }
+  await save();
+  render();
+}
+
 function cardStatus(card) {
   const r = sync?.cards.find((c) => c.slot === card.slot);
-  if (!r) return `<span class="tag warn">עדיין לא אומת</span><small>יאומת בבדיקה הראשונה שתצליח להיכנס לחשבון</small>`;
-  if (r.ok) return `<span class="tag ok">מחובר ומאומת</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.txns.length} חיובים ב-13 חודשים</small>`;
+  const quick = card.company === "visaCal" && card.method === "quick";
+  if (!r || (card.addedAt && Date.parse(r.checkedAt) < Date.parse(card.addedAt) && !r.skipped))
+    return `<span class="tag warn">ממתין לאימות</span><small>${quick ? "יאומת כשכאל תשלח לך קוד SMS ותזין אותו באפליקציה" : "יאומת בכניסה האמיתית הראשונה שתצליח"}</small>`;
+  if (r.ok) return `<span class="tag ok">${r.verifiedBy === "sms" ? "אומת בקוד SMS" : "מחובר ומאומת"}</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.txns.length} חיובים ב-13 חודשים${r.needsManual ? " · בסנכרון היומי האוטומטי לא נבדק (צריך קוד SMS): לחץ \"סנכרון\"" : ""}</small>`;
+  if (r.errorType === "NEEDS_MANUAL") return `<span class="tag warn">ממתין לאימות</span><small>לחץ "סנכרון" ליד החשבון והזן את קוד ה-SMS מכאל</small>`;
   const unknownPage = /UNKNOWN_ERROR/.test(r.errorMessage || "");
   const msg = CARD_ERRORS[r.errorType] || (unknownPage ? (card.company === "visaCal" && card.method !== "quick" ? "אחרי הכניסה האתר הציג מסך לא מוכר (לרוב בקשת קוד SMS או שינוי בממשק). בכאל מומלץ לעבור לכניסה עם תעודת זהות + 4 ספרות + קוד SMS: עדכון פרטים." : "אחרי הכניסה האתר הציג מסך לא מוכר. ביומן הריצה מופיע תיאור המסך (שורות cal-diag) לאבחון.") : "שגיאה: " + (r.errorMessage || r.errorType));
   return `<span class="tag bad">שגיאה</span><small class="error">${esc(msg)}${r.skipped ? " (לא נוסה שוב)" : ""}</small>${r.txns?.length ? `<small>מוצגים נתונים קודמים${r.lastOkAt ? " מ-" + esc(when(r.lastOkAt)) : ""}</small>` : ""}`;
@@ -969,6 +1023,7 @@ function syncBtn(target) {
 function accounts() {
   if (!state.gh || !state.dataKey) return `<p class="notice warn">קודם יש לחבר את המאגר הפרטי. ${btn("להגדרה", "setup", "", "primary small")}</p>`;
   return (
+    verifyPanel() +
     `<section class="panel"><div class="flex"><h2 class="grow">בנקים וכרטיסי אשראי</h2><span class="tag">${state.cards.length}/10</span></div>
       <p class="muted">חיבור דרך אתר חברת האשראי עם הספרייה הפתוחה israeli-bank-scrapers. הפרטים נשמרים מוצפנים בכספת הסודות של המאגר בלבד — לא בטלפון ולא בקבצים.</p>
       ${state.cards.map((c) => `<div class="row"><div class="grow"><b>${esc(c.label)}</b><small>${esc(COMPANIES[c.company]?.name || c.company)}${c.hint ? " · " + esc(c.hint) : ""}</small>${cardStatus(c)}</div><div class="flex">${syncBtn("card:" + c.slot)}${btn("עדכון פרטים", "editcard", c.slot, "ghost small")}${btn("הסרה", "rmcard", c.slot, "danger small")}</div></div>`).join("") || empty("לא חוברו כרטיסים")}
@@ -1055,7 +1110,7 @@ function settings() {
       <dt>ענף data במאגר</dt><dd>קבצים מוצפנים בלבד: תוצאות סנכרון, קבלות שליחה, בקשת קוד SMS.</dd>
       <dt>יומן הריצה ב-GitLab</dt><dd>שלבים ותוצאות. סיסמאות, תעודות זהות וטוקנים מוסתרים ב-[MASKED].</dd></dl></details></section>` +
     `<section class="panel"><h2>אזור מסוכן</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-" + SVC(), "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
-    `<p class="muted">Subvault 3.6.0 · <a href="LICENSE.txt" target="_blank" rel="noopener">רישיון</a> · <a href="THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">רכיבי צד שלישי</a></p>`
+    `<p class="muted">Subvault 3.7.0 · <a href="LICENSE.txt" target="_blank" rel="noopener">רישיון</a> · <a href="THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">רכיבי צד שלישי</a></p>`
   );
 }
 
@@ -1207,8 +1262,8 @@ function cardDialog(slot, preset, method) {
       log(meta.label, existing ? "פרטים עודכנו" : "חשבון נוסף, ממתין לאימות");
       close();
       await save();
-      toast("נשמר. מתחיל בדיקת חיבור אמיתית…");
-      syncNow({ only: "card:" + s });
+      toast(co === "visaCal" && m === "quick" ? "נשמר. כאל תשלח לך עכשיו קוד SMS לאימות…" : "נשמר. מתחיל בדיקת חיבור אמיתית…");
+      verifyCard(s);
     },
   );
 }
@@ -1400,7 +1455,9 @@ document.addEventListener("click", async (e) => {
       case "connect": connectDialog(); break;
       case "connectgh": connectGithubDialog(); break;
       case "sync": close(); syncNow(); break;
-      case "syncone": syncNow({ only: id }); break;
+      case "syncone": id.startsWith("card:") ? verifyCard(Number(id.slice(5))) : syncNow({ only: id }); break;
+      case "verifycard": verifyCard(Number(id)); break;
+      case "verifyclose": verifying = null; render(); break;
       case "setlock":
         state.settings = { ...(state.settings || {}), lockMin: Number(id) };
         await save();
