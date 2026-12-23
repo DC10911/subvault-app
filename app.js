@@ -3,6 +3,8 @@
 import * as vault from "./vault.js";
 import { client } from "./gh.js";
 import { glClient, bootstrap } from "./gl.js";
+import { keepPlace, tvChoice, setTv } from "./ui.js";
+import * as W from "./watch.js";
 
 if (window.top !== window.self) {
   document.documentElement.innerHTML = "";
@@ -117,7 +119,8 @@ const cancelLink = (s) => s.url || CANCEL_LINKS.find(([re]) => re.test(E.norm(s.
 
 function fmt(n, c) {
   try {
-    return new Intl.NumberFormat("he-IL", { style: "currency", currency: c || "ILS", maximumFractionDigits: 2 }).format(n);
+    // "₪97.00" isolated as left-to-right, so the sign and the number look the same inside any sentence
+    return "\u2066" + new Intl.NumberFormat("en-US", { style: "currency", currency: c || "ILS", maximumFractionDigits: 2 }).format(n) + "\u2069";
   } catch {
     return Number(n).toFixed(2) + " " + (c || "");
   }
@@ -200,6 +203,10 @@ $("#modalClose").onclick = close;
 function showLock() {
   state = null;
   sync = null;
+  queue.clear();
+  if (pendingOtp) otpSeen.delete(pendingOtp.id); // still unanswered: ask again after unlocking
+  pendingOtp = null;
+  document.body.classList.add("locked");
   $("#nav").hidden = true;
   $("#lockBtn").hidden = true;
   $("#main").innerHTML = "";
@@ -214,7 +221,7 @@ function showLock() {
         ? `<label for="again">אימות סיסמה</label><input id="again" name="again" type="password" minlength="12" required autocomplete="new-password">
            <label class="check"><input type="checkbox" required> הבנתי שאם אשכח את הסיסמה, הנתונים במכשיר לא ניתנים לשחזור</label>`
         : ""),
-    submitBtn(first ? "יצירה" : "פתיחה") + (first ? "" : `<button type="button" class="ghost" data-action="forgot">שכחתי סיסמה</button>`),
+    submitBtn(first ? "יצירה" : "פתיחה") + (first ? "" : `<button type="button" class="ghost" data-action="forgot">שכחתי סיסמה</button>`) + (first ? `<button type="button" class="ghost" data-action="importvault">יש לי כספת במכשיר אחר</button>` : ""),
     async (d) => {
       if (first) {
         if (d.get("pass") !== d.get("again")) throw new Error("הסיסמאות שונות");
@@ -236,12 +243,13 @@ function autoMailCheck() {
   const last = Date.parse(state.lastMailCheck || state.lastSync?.at || 0) || 0;
   if (Date.now() - last < 3 * 3600e3) return;
   state.lastMailCheck = new Date().toISOString();
-  syncNow({ only: "mail" });
+  syncNow({ only: "mail", quiet: true });
 }
 
 function afterUnlock() {
   lastActivity = Date.now();
   $("#nav").hidden = false;
+  document.body.classList.remove("locked");
   $("#lockBtn").hidden = false;
   page = state.gh && state.dataKey ? "home" : "setup";
   render();
@@ -249,7 +257,12 @@ function afterUnlock() {
     loadData();
     resumeOutbox();
     ensureGitLabCode().catch(() => {}); // fix the project's sync code as soon as the app opens
-    syncNow({ resumeOnly: true }).then(() => autoMailCheck()); // a sync started earlier keeps running in the cloud: show it again
+    if (state.verify && Date.now() - state.verify.since > 60 * 60 * 1000) state.verify = null;
+    if (state.verify && !verifying) verifying = { ...state.verify, phase: "start" };
+    // a sync started earlier keeps running in the cloud: show it again
+    syncNow({ resumeOnly: true }).then(resumeVerify).then(() => autoMailCheck()).catch(() => {});
+    if (state.push?.target && state.push.device !== deviceId()) state.push = { other: true }; // the vault came from another device
+    checkPushAlive();
   }
 }
 
@@ -262,17 +275,28 @@ $("#lockBtn").onclick = relock;
 for (const ev of ["pointerdown", "keydown", "scroll"]) addEventListener(ev, () => (lastActivity = Date.now()), { passive: true });
 // The sync keeps running in the cloud while the app is locked (it is followed again after unlocking),
 // so a running sync no longer keeps the vault open. Only an open bank-code window does.
-const codeWindowOpen = () => !!document.querySelector('#form input[name="otp"]');
+// The same holds for the minutes in which a code is on its way: the owner leaves the app to read the SMS.
+const codeWindowOpen = () => !!document.querySelector('#form input[name="otp"]') || (!!verifying?.sms && ["wait", "start", "code"].includes(verifying.phase) && Date.now() - verifying.since < 12 * 60 * 1000);
 setInterval(() => {
   if (state && Date.now() - lastActivity > lockMs() && !codeWindowOpen()) relock();
 }, 15000);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) hiddenAt = Date.now();
   else if (state && hiddenAt && Date.now() - hiddenAt > Math.min(lockMs(), 60000) && !codeWindowOpen()) relock();
+  else refreshQuietly();
 });
 
 // ------------------------------------------------------------------ data from the private repo
+let loadedAt = 0;
+/** New results that the cloud wrote by itself (the automatic bank check) appear without touching anything. Costs no compute minutes. */
+function refreshQuietly() {
+  if (state?.gh && state.dataKey && !running.sync && !document.hidden && !modal.open && Date.now() - loadedAt > 60000) loadData();
+}
+setInterval(() => Date.now() - loadedAt > 5 * 60000 && refreshQuietly(), 30000);
+
 async function loadData() {
+  loadedAt = Date.now();
+  const seen = sync?.generatedAt;
   try {
     const env = await gh().dataFile("sync.enc.json");
     if (!env) {
@@ -293,8 +317,12 @@ async function loadData() {
       for (const m of sync.mails) if (!state.mails.some((x) => x.slot === m.slot)) state.mails.push({ slot: m.slot, address: m.address, label: m.label, provider: "", restored: true });
       await vault.save(state);
       cancelAgent();
+      const fresh = seen && seen !== sync.generatedAt ? newMoves().filter((x) => x.seenAt > seen) : [];
+      if (fresh.length) toast(fresh.length === 1 ? moveText(fresh[0]) : `${fresh.length} תנועות חדשות בחשבון`);
+      applyWatch().catch(() => {});
     }
   } catch (e) {
+    if (!state) return;
     syncError = e.name === "OperationError" ? "לא ניתן לפענח את נתוני הסנכרון: מפתח ההצפנה השתנה. הרץ סנכרון חדש." : e.message + (e.hint ? " — " + e.hint : "");
   }
   render();
@@ -339,49 +367,69 @@ function candidates() {
 }
 
 // ------------------------------------------------------------------ cloud runs (GitLab CI / GitHub Actions): sync
-async function syncNow({ resumeOnly = false, only = "" } = {}) {
+// One run at a time from this phone. A check of one account ALWAYS gets a run of its own: following somebody else's
+// run (e.g. the daily one) would never log in to that account. GitLab queues it behind a run that is still active.
+const queue = new Set();
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+async function syncNow({ resumeOnly = false, only = "", quiet = false } = {}) {
   if (only && !isGL()) only = ""; // the GitHub workflow has no partial runs
-  if (resumeOnly && (running.sync || !isGL())) return;
+  if (resumeOnly && (running.sync || !isGL())) return null;
   if (running.sync) {
-    running.again = true; // re-check after the current run, so a just-added account is included
-    return toast("בדיקה כבר רצה. אריץ שוב כשתסתיים");
+    if (queue.has(only)) return null;
+    queue.add(only);
+    toast("בתור. יתחיל מיד כשהבדיקה הנוכחית תסתיים");
+    render();
+    while (running.sync && state) await pause(300);
+    if (!queue.delete(only) || !state) return null; // locked meanwhile
   }
   const t0 = Date.now();
   running.sync = { status: "dispatching", url: "", only };
+  if (verifying && verifying.phase === "wait" && only === "card:" + verifying.slot) verifying.phase = "start";
   render();
+  let done = null;
   try {
-    if (!resumeOnly) await ensureGitLabCode();
+    if (!resumeOnly) {
+      await ensureGitLabCode();
+      if (pendingCode) {
+        // never run old code silently: ask here, and continue with this very sync after the approval
+        done = { blocked: true };
+        if (!quiet) approveDialog(only);
+        return done;
+      }
+    }
     let started = null;
     if (isGL()) {
-      // an unfinished sync holds the project's run lock, so a new one would only wait behind it:
-      // follow a recent one, cancel ones that are stuck
       const act = await gh().activeRuns("sync.yml").catch(() => []);
       for (const r of act) {
-        if (!started && Date.now() - Date.parse(r.created_at) < 25 * 60 * 1000) started = r;
-        else if (!resumeOnly) await gh().cancelRun(r.id).catch(() => {});
+        const recent = Date.now() - Date.parse(r.created_at) < 25 * 60 * 1000;
+        if (recent && !started && (resumeOnly || !only)) started = r; // a full sync that already runs is simply followed
+        else if (!recent && !resumeOnly) await gh().cancelRun(r.id).catch(() => {}); // stuck: it would hold the lock
       }
       if (started && !resumeOnly) log("סנכרון", "ממשיך לעקוב אחרי סנכרון שכבר רץ");
     }
-    if (!started && resumeOnly) {
-      running.sync = null;
-      render();
-      return;
-    }
+    if (!started && resumeOnly) return null;
     if (!started) started = await gh().dispatch("sync.yml", state.gh.branch, isGL() && only ? { only } : undefined);
-    running.sync = { status: started.status || "queued", url: started.html_url || "", runId: started.id, createdAt: started.created_at, only };
+    running.sync = { status: started?.status || "queued", url: started?.html_url || "", runId: started?.id, createdAt: started?.created_at, only };
+    if (verifying && only === "card:" + verifying.slot) {
+      state.verify = { slot: verifying.slot, sms: verifying.sms, since: verifying.since, runId: started?.id }; // survives a lock
+      await vault.save(state);
+    }
     render();
     watchOtp();
     watchProgress(started);
-    if (!resumeOnly) log(only === "mail" ? "בדיקת מיילים" : "סנכרון", only === "mail" ? "הסוכן בודק אישורי ביטול" : only ? "סנכרון חשבון: " + targetName(only) : "הופעל ידנית");
+    if (!resumeOnly) log(only === "mail" ? "בדיקת מיילים" : "סנכרון", only === "mail" ? "הסוכן בודק אישורי ביטול" : only.startsWith("push") ? "התראת ניסיון" : only ? "סנכרון חשבון: " + targetName(only) : "הופעל ידנית");
     const run = await waitForRun("sync.yml", t0, (r) => !started?.id || r.id === started.id, (s) => {
+      if (!running.sync) return;
       running.sync = { ...running.sync, ...s };
       render();
     }, started?.id);
     if (isGL()) await refreshProgress(started).catch(() => {});
+    if (!state) return null;
     state.lastRunStages = running.sync?.stages || null;
+    done = run;
     if (run.conclusion === "success") {
       await loadData();
-      toast("הסנכרון הסתיים");
+      if (!only.startsWith("push")) toast("הסנכרון הסתיים");
     } else {
       toast("ריצת הסנכרון נכשלה — פרטים בעמוד הבית");
       syncError =
@@ -392,19 +440,18 @@ async function syncNow({ resumeOnly = false, only = "" } = {}) {
             : `ריצת הסנכרון הסתיימה ב-${run.conclusion}. אפשר לראות את היומן ב-GitHub.`;
       state.lastRunUrl = run.html_url;
     }
+    return done;
   } catch (e) {
+    if (!state) return null; // locked meanwhile: the run goes on in the cloud and is followed again after unlocking
     state.lastRunUrl = "";
     syncError = /identity verification/i.test(e.message)
-      ? "GitLab עדיין לא מאפשר הרצה כי חסר אימות זהות בחשבון. פתח את gitlab.com/-/identity_verification, השלם את האימות, וחזור ללחוץ ״סנכרן עכשיו״. הפרטים שלך כבר שמורים."
+      ? "GitLab עדיין לא מאפשר הרצה כי חסר אימות זהות בחשבון. פתח את gitlab.com/-/identity_verification, השלם את האימות, וחזור ללחוץ ״סנכרון״. הפרטים שלך כבר שמורים."
       : e.message + (e.hint ? " — " + e.hint : "");
     toast("הפעלת הסנכרון נכשלה");
+    return done;
   } finally {
     running.sync = null;
     if (state) save();
-    if (running.again && state) {
-      running.again = false;
-      setTimeout(syncNow, 1000);
-    }
   }
 }
 
@@ -459,7 +506,7 @@ export function logTail(log, n = 14) {
 async function refreshProgress(started) {
   if (!isGL() || !running.sync) return;
   const [run, pr] = await Promise.all([gh().run(started.id), gh().progress(started.id)]);
-  if (!running.sync) return;
+  if (running.sync?.runId !== started.id || !state) return;
   running.sync.stages = parseStages({
     run, job: pr.job, log: pr.log,
     cardLabel: (n) => state.cards.find((c) => String(c.slot) === String(n))?.label || "כרטיס " + n,
@@ -473,7 +520,7 @@ async function refreshProgress(started) {
 
 async function watchProgress(started) {
   if (!isGL() || !started?.id) return;
-  while (running.sync && state) {
+  while (running.sync?.runId === started.id && state) {
     await refreshProgress(started).catch(() => {});
     await new Promise((r) => setTimeout(r, 5000));
   }
@@ -493,6 +540,9 @@ function stagesHtml(steps, live) {
 
 // ------------------------------------------------------------------ one-time code from the bank, while a sync runs
 const otpSeen = new Set();
+let pendingOtp = null; // a code the job still waits for: it can be reopened until it is answered or expires
+const otpWaiting = () => (pendingOtp && running.sync && Date.now() - Date.parse(pendingOtp.at) < 5 * 60 * 1000 ? pendingOtp : null);
+const otpButton = () => btn("הזנת הקוד", "enterotp", "", "primary");
 async function watchOtp() {
   if (!isGL() || watchOtp.on) return;
   watchOtp.on = true;
@@ -505,10 +555,12 @@ async function watchOtp() {
       const req = await vault.openEnvelope(env, state.dataKey, "otp").catch(() => null);
       if (!req || otpSeen.has(req.id) || Date.now() - Date.parse(req.at) > 5 * 60 * 1000) continue;
       otpSeen.add(req.id);
+      pendingOtp = req;
       if (verifying && verifying.slot === req.slot) {
         verifying = { ...verifying, phase: "code", sms: true };
         render();
       }
+      render();
       otpDialog(req);
     }
   } finally {
@@ -532,6 +584,7 @@ function otpDialog(req) {
       if (Date.now() > until) throw new Error("עברו 5 דקות. הפעל סנכרון חדש וקבל קוד חדש.");
       const sealed = await vault.sealEnvelope({ code, id: req.id, at: new Date().toISOString() }, state.dataKey, "otp-answer");
       await gh().putOtp("SV_OTP_" + req.id, JSON.stringify(sealed));
+      pendingOtp = null;
       log(req.label, "קוד אימות נשלח לסנכרון");
       if (verifying && verifying.slot === req.slot) verifying = { ...verifying, phase: "done" };
       close();
@@ -547,13 +600,16 @@ async function sha256Hex(text) {
   const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
-function codeUpdatePanel() {
-  if (!pendingCode) return "";
+function codeUpdateText() {
   const h = pendingCode.hash;
-  return `<section class="panel"><h2>עדכון לקוד הסנכרון בענן</h2>
-    <p>גרסה חדשה של הקוד שרץ ב-GitLab מוכנה: <b dir="ltr">${esc(pendingCode.version)}</b> (במקום <span dir="ltr">${esc(pendingCode.from)}</span>). הקוד הזה נכנס לחשבונות שלך, ולכן הוא מותקן רק באישור שלך.</p>
-    <p class="muted">טביעת אצבע (SHA-256): <code dir="ltr">${esc(h.slice(0, 16))}…${esc(h.slice(-8))}</code>. עד האישור הסנכרון ממשיך עם הקוד הקודם.</p>
-    ${btn("אישור והתקנה", "approvecode", "", "primary")}</section>`;
+  return `<p>גרסה חדשה של הקוד שרץ ב-GitLab מוכנה: <b dir="ltr">${esc(pendingCode.version)}</b> (במקום <span dir="ltr">${esc(pendingCode.from)}</span>). הקוד הזה נכנס לחשבונות שלך, ולכן הוא מותקן רק באישור שלך.</p>
+    <p class="muted">טביעת אצבע (SHA-256): <code dir="ltr">${esc(h.slice(0, 16))}…${esc(h.slice(-8))}</code>. עד האישור לא יופעל סנכרון חדש מהאפליקציה.</p>`;
+}
+function codeUpdatePanel() {
+  return pendingCode ? `<section class="panel attention"><h2>עדכון לקוד הסנכרון בענן</h2>${codeUpdateText()}${btn("אישור והתקנה", "approvecode", "", "primary")}</section>` : "";
+}
+function approveDialog(only) {
+  open("אישור עדכון לפני הסנכרון", codeUpdateText(), btn("אישור, התקנה והמשך", "approvecode", "run:" + only, "primary"));
 }
 function ensureGitLabCode() {
   codeCheck ??= ensureGitLabCodeOnce().finally(() => (codeCheck = null));
@@ -565,7 +621,7 @@ async function ensureGitLabCodeOnce() {
   if (!r || !r.ok) return;
   const bundle = await r.json();
   // compare with the code actually in the project, not only with what this phone remembers
-  const live = await gh().call(`/projects/${encodeURIComponent(state.gh.projectId)}/repository/files/.subvault-version/raw?ref=${encodeURIComponent(state.gh.branch)}`, { raw: true, allow404: true }).catch(() => null);
+  const live = await gh().call(`/projects/${encodeURIComponent(state.gh.projectId)}/repository/files/.subvault-version/raw?ref=${encodeURIComponent(state.gh.branch)}`, { raw: true, allow404: true });
   if (live && live.trim() === bundle.version) {
     state.gh.bundle = bundle.version;
     pendingCode = null;
@@ -752,13 +808,16 @@ async function checkOutboxOnce(e) {
 const mailLabel = (slot) => state.mails.find((m) => m.slot === Number(slot))?.address || "תיבה " + slot;
 
 // ------------------------------------------------------------------ pages
-const titles = { setup: "הגדרה ראשונית", home: "המנויים שלי", subs: "מנויים", accounts: "כרטיסים ותיבות", cancel: "ביטולים ואימות", settings: "הגדרות ופרטיות" };
+const titles = { setup: "הגדרה ראשונית", bank: "עובר ושוב", subs: "מנויים", accounts: "כרטיסים ותיבות", cancel: "ביטולים ואימות", settings: "הגדרות ופרטיות" };
 
 function render() {
   if (!state) return;
-  document.querySelectorAll("#nav button").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
-  const views = { setup, home, subs, accounts, cancel: cancelPage, settings };
-  $("#main").innerHTML = `<h1>${esc(titles[page])}</h1>` + views[page]();
+  document.querySelectorAll("#nav button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.page === page);
+    if (b.dataset.page === page) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  });
+  const views = { setup, home, bank: bankPage, subs, accounts, cancel: cancelPage, settings };
+  keepPlace(() => { $("#main").innerHTML = (titles[page] ? `<h1>${esc(titles[page])}</h1>` : "") + `<div class="page ${page}">${views[page]()}</div>`; });
   if (page === "subs") {
     const refresh = () => ($("#results").innerHTML = subList(filtered()));
     $("#search").oninput = (e) => ((search = e.target.value), refresh());
@@ -766,6 +825,7 @@ function render() {
   }
 }
 function go(p) {
+  if (page === "bank" && p !== "bank" && sync) { state.bankSeenAt = sync.generatedAt; vault.save(state).catch(() => {}); }
   page = p;
   search = "";
   filter = "all";
@@ -791,19 +851,19 @@ function setup() {
       ? `<section class="panel"><h2>חיבור המאגר הפרטי</h2>
         <p>הסנכרון רץ בחינם ב-GitLab. צריך רק חשבון GitLab מאומת וטוקן אחד. האפליקציה תקים את המאגר הפרטי לבד.</p>
         ${btn("חיבור ובדיקה", "connect", "", "primary")}</section>`
-      : `<section class="panel"><h2>השלב הבא</h2><p>הוסף כרטיסים ותיבות דואר, ואז הפעל סנכרון.</p><div class="flex">${btn("לחשבונות ולתיבות", "accounts", "", "primary")}${state.cards.length || state.mails.length ? btn("סנכרן עכשיו", "sync") : ""}</div></section>`)
+      : `<section class="panel"><h2>השלב הבא</h2><p>הוסף כרטיסים ותיבות דואר, ואז הפעל סנכרון.</p><div class="flex">${btn("לחשבונות ולתיבות", "accounts", "", "primary")}${state.cards.length || state.mails.length ? btn("בדיקת כל החשבונות", "sync") : ""}</div></section>`)
   );
 }
 
 function syncPanel() {
   const ls = state.lastSync;
   const r = running.sync;
-  return `<section class="panel"><div class="flex"><h2 class="grow">סנכרון</h2>${r ? "" : btn("סנכרן עכשיו", "sync", "", "primary")}</div>
-    ${r?.offline ? `<p class="notice warn">אין כרגע חיבור לאינטרנט בטלפון. הסנכרון ממשיך לרוץ בענן, והתצוגה תתעדכן כשהחיבור יחזור.</p>` : ""}${r ? (r.stages ? `<p>הסנכרון רץ. כך הוא מתקדם כרגע:</p>${stagesHtml(r.stages, true)}${r.tail ? `<details open><summary>מה כתוב עכשיו ביומן הריצה</summary><pre class="logtail" dir="ltr">${esc(r.tail)}</pre></details>` : ""}${r.jobUrl ? `<p><a href="${esc(safeUrl(r.jobUrl))}" target="_blank" rel="noopener">היומן המלא ב-GitLab</a></p>` : ""}` : `<p>הסנכרון ${r.status === "in_progress" ? "רץ ב-" + SVC() : r.status === "queued" ? "ממתין בתור ב-" + SVC() : "מופעל"}…</p><div class="progress"><i></i></div>`) : ""}
+  return `<section class="panel"><h2>${r ? "סנכרון פעיל" : "הסנכרון האחרון"}</h2>
+    ${r && otpWaiting() && otpWaiting().slot !== verifying?.slot ? `<p class="notice warn">${esc(otpWaiting().label)} מחכה לקוד ששלח לך.</p>${otpButton()}` : ""}${r?.offline ? `<p class="notice warn">אין כרגע חיבור לאינטרנט בטלפון. הסנכרון ממשיך לרוץ בענן, והתצוגה תתעדכן כשהחיבור יחזור.</p>` : ""}${r ? (r.stages ? `<p>הסנכרון רץ. כך הוא מתקדם כרגע:</p>${stagesHtml(r.stages, true)}${r.tail ? `<details open><summary>מה כתוב עכשיו ביומן הריצה</summary><pre class="logtail" dir="ltr">${esc(r.tail)}</pre></details>` : ""}${r.jobUrl ? `<p><a href="${esc(safeUrl(r.jobUrl))}" target="_blank" rel="noopener">היומן המלא ב-GitLab</a></p>` : ""}` : `<p>הסנכרון ${r.status === "in_progress" ? "רץ ב-" + SVC() : r.status === "queued" ? "ממתין בתור ב-" + SVC() : "מופעל"}…</p><div class="progress"><i></i></div>`) : ""}
     ${!r && state.lastRunStages ? `<details><summary>שלבי הסנכרון האחרון</summary>${stagesHtml(state.lastRunStages, false)}</details>` : ""}
     ${syncError ? `<p class="notice bad">${esc(syncError)}${state.lastRunUrl ? ` <a href="${esc(safeUrl(state.lastRunUrl))}" target="_blank" rel="noopener">ליומן הריצה</a>` : ""}</p>` : ""}
     ${ls ? `<dl class="kv"><dt>עדכון אחרון</dt><dd>${esc(when(ls.at))}</dd><dt>כרטיסים</dt><dd>${ls.cardsOk}/${ls.cards} תקינים</dd><dt>תיבות דואר</dt><dd>${ls.mailsOk}/${ls.mails} תקינות</dd></dl>` : `<p class="muted">עדיין לא בוצע סנכרון. סנכרון אוטומטי רץ כל בוקר.</p>`}
-    ${sync && (sync.cards.some((c) => !c.ok) || sync.mails.some((m) => m.ok === false)) ? `<p class="notice warn">יש חשבונות עם שגיאה. ${btn("לפרטים", "accounts", "", "ghost small")}</p>` : ""}
+    ${page !== "accounts" && sync && (sync.cards.some((c) => !c.ok) || sync.mails.some((m) => m.ok === false)) ? `<p class="notice warn">יש חשבונות עם שגיאה. ${btn("לפרטים", "accounts", "", "ghost small")}</p>` : ""}
   </section>`;
 }
 
@@ -818,22 +878,216 @@ function alerts() {
   return out.join("");
 }
 
+/** What was charged this month (from the statements) and what is still expected (next billing dates). */
+function monthPlan() {
+  const t = today(), ym = t.slice(0, 7), items = [];
+  let foreign = 0;
+  for (const s of active()) {
+    const live = liveOf(s);
+    const cost = live?.chargedILS ?? (s.currency === "ILS" ? s.amount : null);
+    for (const c of live?.charges || []) if (c.date.startsWith(ym) && c.date <= t) items.push({ id: s.id, name: s.name, date: c.date, ils: c.charged ?? null, show: c.charged != null ? fmt(c.charged, "ILS") : fmt(c.amount, c.currency), done: true });
+    let n = live?.next || s.next;
+    for (let i = 0; n && n < t && i < 60; i++) n = E.addPeriod(n, s.period);
+    for (let i = 0; n && n.startsWith(ym) && i < 6; i++) {
+      if (cost == null) foreign++;
+      items.push({ id: s.id, name: s.name, date: n, ils: cost, show: cost != null ? fmt(cost, "ILS") : fmt(s.amount, s.currency), done: false });
+      n = E.addPeriod(n, s.period);
+    }
+  }
+  items.sort((a, b) => a.date.localeCompare(b.date) || Number(b.done) - Number(a.done));
+  const add = (done) => items.filter((x) => x.done === done).reduce((a, x) => a + (x.ils || 0), 0);
+  return { t, ym, items, paid: add(true), left: add(false), foreign };
+}
+
+function timeline({ t, ym, items }) {
+  const [y, m] = ym.split("-").map(Number), days = new Date(Date.UTC(y, m, 0)).getUTCDate(), now = Number(t.slice(8));
+  const max = Math.max(1, ...items.map((x) => x.ils || 0));
+  const size = (x) => Math.max(4, Math.round(((x.ils || 0) / max) * 100));
+  const bar = (x) => `<button type="button" class="bar ${x.done ? "done" : ""}" data-action="edit" data-id="${esc(x.id)}" data-size="${size(x)}" aria-label="${esc(`${x.name}, ${x.show}, ${x.done ? "ירד ב-" : "צפוי ב-"}${dd(x.date)}`)}"><span class="lab"><b>${esc(x.name)}</b>${esc(x.show)}</span></button>`;
+  const chart = `<div class="days ${days > 30 ? "" : "short"}">${Array.from({ length: days }, (_, i) => {
+    const d = i + 1, mine = items.filter((x) => Number(x.date.slice(8)) === d);
+    return `<div class="day ${d === now ? "now" : ""}"><div class="col">${d === now ? `<span class="lab today">היום</span>` : ""}${mine.map(bar).join("")}</div><span class="num">${d}</span></div>`;
+  }).join("")}</div>`;
+  const row = (x) => `<li><button type="button" class="line ${x.done ? "done" : ""}" data-action="edit" data-id="${esc(x.id)}"><span class="num">${Number(x.date.slice(8))}</span><span class="track"><i data-size="${size(x)}"></i><b>${esc(x.name)}</b><span class="money">${esc(x.show)}</span></span></button></li>`;
+  const before = items.filter((x) => x.date < t || x.done), after = items.filter((x) => !before.includes(x));
+  const list = `<ol class="agenda">${before.map(row).join("")}<li class="now">היום, ${now}.${m}</li>${after.map(row).join("")}</ol>`;
+  // several charges on one day are stacked and labels need room: a very full month reads better as a list
+  return `<div class="timeline ${items.length > 16 ? "dense" : ""}">${chart}${list}</div>`;
+}
+
+const todo = (title, text, action, cls = "") => `<div class="row todo ${cls}"><div class="grow"><b>${title}</b><small>${text}</small></div>${action}</div>`;
+function waiting() {
+  const out = [], c = candidates();
+  if (!state.gh || !state.dataKey) out.push(todo("ההגדרה לא הושלמה", "בלי חיבור לענן אין סנכרון", btn("להמשך הגדרה", "setup", "", "primary small")));
+  for (const k of state.cards) {
+    const r = sync?.cards.find((x) => x.slot === k.slot);
+    if (r?.autoPaused || (r?.needsManual && Date.now() - Date.parse(r.checkedAt) > 24 * 3600e3)) out.push(todo(`${esc(k.label)}: נדרש קוד SMS`, `הנתונים מ-${esc(when(r.checkedAt))}. בלי קוד הם לא מתעדכנים`, syncBtn("card:" + k.slot)));
+    else if (r && !r.ok && r.errorType !== "NEEDS_MANUAL") out.push(todo(`${esc(k.label)}: החיבור נכשל`, "הנתונים לא מתעדכנים", btn("לפרטים", "accounts", "", "secondary small"), "bad"));
+  }
+  if (sync?.mails.some((m) => m.ok === false)) out.push(todo("תיבת דואר לא מחוברת", "הסנכרון שלה נכשל", btn("לפרטים", "accounts", "", "secondary small"), "bad"));
+  if (c.length) out.push(todo(c.length === 1 ? "זוהה מנוי אפשרי אחד" : `זוהו ${c.length} מנויים אפשריים`, "אשר רק מה שאתה מזהה. עד אז הם לא נספרים", btn("לבדיקה", "subs", "", "primary small")));
+  if (sync) for (const list of I.duplicates(I.perCard(sync.cards, { today: today() }))) out.push(todo(`${esc(list[0].name)} מחויב פעמיים`, list.map((x) => esc(cardName(x.card, x.account))).join(" + "), btn("השוואה", "subs", "", "secondary small")));
+  if (bankCards().length && !state.push?.verifiedAt) out.push(todo("התראות על כסף שנכנס או יורד", "עדיין לא פעילות במכשיר הזה", btn("הפעלה", "bank", "", "secondary small")));
+  return out.join("");
+}
+
 function home() {
-  const a = active();
-  const c = candidates();
-  const next = a.filter((s) => s.next && s.next >= today()).sort((x, y) => x.next.localeCompare(y.next));
+  const p = monthPlan(), a = active(), w = waiting();
+  const head = p.items.length
+    ? `<header class="sum"><h1>${p.left ? `עוד ${esc(fmt(p.left, "ILS"))} יירדו החודש` : "לא צפויים עוד חיובים החודש"}</h1><p>כבר ירדו ${esc(fmt(p.paid, "ILS"))} על ${a.length === 1 ? "מנוי אחד" : a.length + " מנויים"} במעקב${p.foreign ? `. ${p.foreign} חיובים במטבע זר לא נכללים בסכום` : ""}</p></header>${timeline(p)}`
+    : `<header class="sum"><h1>${a.length ? "אין חיובים החודש" : "על מה אתה משלם?"}</h1><p>${a.length ? `${a.length === 1 ? "מנוי אחד" : a.length + " מנויים"} במעקב, ${esc(sum(a))} לחודש בממוצע` : state.cards.length ? "אשר את המנויים שזוהו, וכאן יופיע ציר החיובים של החודש." : "חבר כרטיס אשראי או חשבון בנק, והמנויים יזוהו מהחיובים עצמם."}</p>${state.cards.length ? "" : btn("חיבור חשבון", state.gh ? "accounts" : "setup", "", "primary")}</header>`;
   return (
-    (!state.gh || !state.dataKey ? `<p class="notice warn">ההגדרה לא הושלמה. ${btn("להמשך הגדרה", "setup", "", "primary small")}</p>` : "") +
+    `<div class="full">${head}</div>` +
     codeUpdatePanel() +
     verifyPanel() +
-    `<div class="hero"><div class="flex"><span class="grow">עלות חודשית משוערת</span>${btn("פירוט", "subs")}</div><strong>${esc(sum(a))}</strong>
-      <div class="stats"><span><b>${a.length}</b>במעקב</span><span><b>${c.length}</b>לבדיקה</span><span><b>${state.subs.filter((s) => s.status === "requested").length}</b>בתהליך ביטול</span></div></div>` +
     alerts() +
-    (c.length ? `<section class="panel"><div class="flex"><h2 class="grow">זוהו ${c.length} מנויים אפשריים</h2>${btn("לבדיקה", "subs", "", "primary small")}</div><p class="muted">זיהוי אוטומטי אינו הוכחה למנוי פעיל — אשר או דחה כל אחד.</p></section>` : "") +
-    (state.gh && state.dataKey ? syncPanel() : "") +
-    `<section class="panel"><h2>חיובים קרובים</h2>${next.length ? subList(next.slice(0, 5)) : empty("אין חיובים מתוזמנים", "מועדי החיוב של מנויים מאושרים יופיעו כאן.")}</section>`
+    (w ? `<section class="panel"><h2>מחכה לך</h2>${w}</section>` : "") +
+    bankSummary() +
+    byCardSummary() +
+    (running.sync || syncError ? syncPanel() : "")
   );
 }
+function byCardSummary() {
+  if (!sync) return "";
+  const g = I.perCard(sync.cards, { today: today() }).map((x) => ({ ...x, total: x.subs.filter((q) => q.kind !== "bill").reduce((n, q) => n + (q.monthlyILS || 0), 0) })).filter((x) => x.total);
+  return g.length ? `<section class="panel"><div class="flex"><h2 class="grow">מנויים לפי כרטיס</h2>${btn("פירוט", "subs", "", "ghost small")}</div>${g.sort((x, y) => y.total - x.total).map((x) => `<div class="row"><div class="grow"><b>${esc(x.label)}</b>${x.account ? `<small><span dir="ltr">•••• ${esc(x.account)}</span></small>` : ""}</div><span class="money">${esc(fmt(x.total, "ILS"))} לחודש</span></div>`).join("")}</section>` : "";
+}
+
+// ------------------------------------------------------------------ current account (עו"ש)
+const bankCards = () => state.cards.filter((c) => COMPANIES[c.company]?.kind === "bank");
+const bankResults = () => bankCards().map((c) => ({ card: c, r: sync?.cards.find((x) => x.slot === c.slot) }));
+const allMoves = () => (sync?.cards || []).flatMap((c) => (c.bank?.moves || []).map((m) => ({ ...m, slot: c.slot }))).sort((a, b) => b.date.localeCompare(a.date));
+const newMoves = () => allMoves().filter((m) => m.seenAt && m.seenAt > (state.bankSeenAt || ""));
+const signed = (m) => `<span class="money ${m.amount > 0 ? "in" : ""}" dir="ltr">${m.amount > 0 ? "+" : "−"}${esc(fmt(Math.abs(m.amount), m.currency))}</span>`;
+const moveText = (m) => `${m.amount > 0 ? "נכנסו" : "ירדו"} ${fmt(Math.abs(m.amount), m.currency)} · ${m.desc}`;
+const moveRow = (m) => `<div class="row"><div class="grow"><b dir="auto">${esc(m.desc || "ללא תיאור")}</b>${m.memo ? `<small dir="auto">${esc(m.memo)}</small>` : ""}<small>${esc(dd(m.date))}${m.pending ? " · ממתין לאישור הבנק" : ""}</small></div>${m.seenAt && m.seenAt > (state.bankSeenAt || "") ? `<span class="tag new">חדש</span>` : ""}${signed(m)}</div>`;
+let moveFilter = "all", moveCount = 40;
+
+function balances() {
+  return bankResults().flatMap(({ card, r }) => (r?.bank?.accounts || []).map((a) => `<div class="balance"><span>${esc(card.label)} <span dir="ltr">•••• ${esc(a.account)}</span></span><strong dir="ltr">${a.balance == null ? "—" : esc(fmt(a.balance, "ILS"))}</strong><small>נכון ל-${esc(when(r.checkedAt))}${r.ok ? "" : ". הבדיקה האחרונה נכשלה"}</small></div>`)).join("");
+}
+function bankSummary() {
+  if (!bankCards().length) return "";
+  const m = allMoves();
+  return `<section class="panel"><div class="flex"><h2 class="grow">עובר ושוב</h2>${btn(newMoves().length > 1 ? `${newMoves().length} תנועות חדשות` : newMoves().length ? "תנועה חדשה" : "כל התנועות", "bank", "", "ghost small")}</div>${balances() || `<p class="muted">עוד לא נמשכו תנועות. לחץ "סנכרון" ליד הבנק בעמוד החשבונות.</p>`}${m.slice(0, 4).map(moveRow).join("")}</section>`;
+}
+function bankPage() {
+  if (!state.gh || !state.dataKey) return `<p class="notice warn full">קודם יש לחבר את המאגר הפרטי. ${btn("להגדרה", "setup", "", "primary small")}</p>`;
+  if (!bankCards().length) return `<section class="panel full"><h2>עוד לא חיברת חשבון בנק</h2><p>אחרי החיבור יופיעו כאן היתרה וכל התנועות, הנתונים יתעדכנו לבד, ותקבל התראה כשכסף נכנס או יורד.</p>${btn("חיבור חשבון בנק", "addcard", "", "primary")}</section>`;
+  const m = allMoves().filter((x) => moveFilter === "all" || (moveFilter === "in" ? x.amount > 0 : x.amount < 0));
+  const ym = today().slice(0, 7), mon = allMoves().filter((x) => x.date.startsWith(ym) && x.currency === "ILS");
+  const total = (s) => fmt(Math.abs(mon.filter((x) => Math.sign(x.amount) === s).reduce((a, x) => a + x.amount, 0)), "ILS");
+  return (
+    codeUpdatePanel() + verifyPanel() +
+    `<section class="panel"><div class="flex"><h2 class="grow">יתרה</h2>${bankCards().map((c) => syncBtn("card:" + c.slot)).join("")}</div>${balances() || `<p class="muted">עוד לא נמשכו תנועות. לחץ "סנכרון".</p>`}
+      <dl class="kv"><dt>נכנסו החודש</dt><dd>${esc(total(1))}</dd><dt>ירדו החודש</dt><dd>${esc(total(-1))}</dd></dl></section>` +
+    watchPanel() +
+    `<section class="panel full"><div class="flex"><h2 class="grow">תנועות</h2><div class="seg">${[["all", "הכול"], ["in", "נכנסו"], ["out", "ירדו"]].map(([k, l]) => `<button type="button" class="${k === moveFilter ? "on" : ""}" aria-pressed="${k === moveFilter}" data-action="movefilter" data-id="${k}">${l}</button>`).join("")}</div></div>
+      <div class="moves">${m.slice(0, moveCount).map(moveRow).join("") || empty("אין תנועות להצגה", "נשמרות תנועות מ-120 הימים האחרונים.")}</div>${m.length > moveCount ? btn(`עוד ${Math.min(40, m.length - moveCount)} תנועות`, "moremoves", "", "secondary") : ""}</section>`
+  );
+}
+
+// ---- automatic check + alerts
+const watchSecs = () => sync?.watch?.secs || W.GUESS_SECS;
+const watchN = () => (state.watch?.n === "best" ? W.maxPerDay(watchSecs()) : Math.min(state.watch?.n || 1, W.maxPerDay(watchSecs())));
+const allPaused = () => { const b = bankResults(); return b.length > 0 && b.every(({ r }) => r?.autoPaused); };
+/** Keeps the cloud schedule equal to the choice in the app. */
+let applying = null;
+function applyWatch() {
+  applying ??= (async () => {
+    if (!isGL() || !state?.watch) return;
+    const w = state.watch;
+    if (allPaused() && !w.codeAt) { w.codeAt = new Date().toISOString(); await vault.save(state); } // the bank wants a code even from a known device
+    const cron = w.on && !w.codeAt && bankResults().some(({ r }) => r?.ok) ? W.cronFor(watchN()) : null;
+    if (w.applied === (cron || "off")) return;
+    await gh().setBankSchedule(cron, state.gh.branch);
+    if (!state) return;
+    w.applied = cron || "off";
+    await vault.save(state);
+    render();
+  })().finally(() => (applying = null));
+  return applying;
+}
+let used = null, usedAt = 0;
+function loadUsed() {
+  if (!isGL() || Date.now() - usedAt < 5 * 60000) return;
+  usedAt = Date.now();
+  gh().minutesUsed(today().slice(0, 7)).then((n) => { used = n; if (page === "bank") render(); }).catch(() => {});
+}
+function watchPanel() {
+  if (!isGL()) return "";
+  loadUsed();
+  const w = state.watch || {}, secs = watchSecs(), n = watchN(), measured = !!sync?.watch?.secs, p = state.push;
+  const auto = w.codeAt
+    ? `<p class="notice warn"><b>הבנק מבקש קוד SMS בכל כניסה.</b> בלי שתקליד קוד אין דרך להיכנס, ולכן העדכון האוטומטי נעצר (${esc(when(w.codeAt))}) כדי לא לשלוח לך קודים סתם. "סנכרון" ידני עובד כרגיל.</p>${btn("ניסיון נוסף לעדכון אוטומטי", "watchretry", "", "secondary small")}`
+    : `<div class="seg">${W.options(secs).map((o) => `<button type="button" class="${w.on && n === o.n ? "on" : ""}" aria-pressed="${!!w.on && n === o.n}" data-action="setwatch" data-id="${o.best ? "best" : o.n}" ${o.fits ? "" : "disabled"}>${o.label}<small>${o.fits ? (o.best ? "המקסימום בחינם" : `${o.minutes} דקות בחודש`) : `דורש ${o.minutes} דקות`}</small></button>`).join("")}<button type="button" class="${w.on ? "" : "on"}" aria-pressed="${!w.on}" data-action="setwatch" data-id="off">כבוי</button></div>
+       <p class="muted">GitLab נותן ${W.FREE_MINUTES} דקות ענן בחודש בחינם. בדיקה אחת לוקחת ${measured ? `${mmss(secs)} דקות (נמדד בבדיקה האחרונה)` : `בערך ${mmss(secs)} דקות (הערכה, עד הבדיקה האוטומטית הראשונה)`}, ו-${W.RESERVE} דקות נשמרות לסנכרון היומי ולביטולים.${used != null ? ` נוצלו החודש: ${Math.round(used)}.` : ""}</p>`;
+  const supported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+  const push = !supported
+    ? `<p class="notice">הדפדפן הזה לא תומך בהתראות. באייפון: שתף ← "הוספה למסך הבית", ואז פתח את Subvault מהאייקון.</p>`
+    : p?.verifiedAt
+      ? `<p class="notice ok">פעילות במכשיר הזה. נבדק בהתראה אמיתית ${esc(when(p.verifiedAt))}.</p><label class="check"><input type="checkbox" id="pushdetails" data-action="pushdetails" ${p.target?.details !== false ? "checked" : ""}> להציג סכום ותיאור בהתראה (נראה גם במסך נעול)</label>${btn("כיבוי התראות", "pushoff", "", "ghost small")}`
+      : p?.nonce
+        ? `<p class="notice">שלחנו התראת ניסיון. ההתראות יסומנו כפעילות רק כשהיא תגיע לכאן.</p><div class="flex">${btn("שליחה חוזרת", "pushtest", "", "secondary small")}${btn("ביטול", "pushoff", "", "ghost small")}</div>`
+        : `${p?.other ? `<p class="notice">ההתראות פעילות במכשיר השני שלך. הן מגיעות למכשיר אחד בכל פעם, והפעלה כאן תעביר אותן לכאן.</p>` : ""}${p?.lost ? `<p class="notice warn">המנוי להתראות פג או בוטל בטלפון. הפעל אותו מחדש.</p>` : ""}<p class="muted">הודעה לטלפון כשנמצאה תנועה חדשה, גם כשהאפליקציה סגורה. היא מגיעה בבדיקה הבאה, לא בשנייה שהכסף זז: הבנק לא מודיע לאפליקציות חיצוניות.</p>${btn("הפעלת התראות", "pushon", "", "primary small")}`;
+  return `<section class="panel"><h2>עדכון אוטומטי</h2>${auto}<h2 class="sub">התראות</h2>${push}</section>`;
+}
+
+/** Which device this vault copy lives on: alerts reach only the device that turned them on. */
+function deviceId() {
+  let d = localStorage.getItem("subvault-device");
+  if (!d) localStorage.setItem("subvault-device", (d = uid()));
+  return d;
+}
+const b64u = (u8) => btoa(String.fromCharCode(...new Uint8Array(u8))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+async function pushOn() {
+  if ((await Notification.requestPermission()) !== "granted") throw new Error("ההתראות חסומות. אפשר אותן בהגדרות הדפדפן או הטלפון עבור Subvault ונסה שוב");
+  const reg = await navigator.serviceWorker.ready;
+  await (await reg.pushManager.getSubscription())?.unsubscribe();
+  // the sender key is made here; its private half goes only to the masked variable and the encrypted vault
+  const kp = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]);
+  const pub = await crypto.subtle.exportKey("raw", kp.publicKey);
+  const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: pub });
+  const k = sub.toJSON().keys;
+  const target = { endpoint: sub.endpoint, p256dh: k.p256dh, auth: k.auth, vapid: { pub: b64u(pub), d: (await crypto.subtle.exportKey("jwk", kp.privateKey)).d }, sub: location.origin + location.pathname, details: true };
+  await gh().putSecret("SV_PUSH", JSON.stringify(target));
+  state.push = { target, device: deviceId() };
+  await pushTest();
+}
+async function pushTest() {
+  state.push = { ...state.push, nonce: uid().replace(/-/g, ""), verifiedAt: null };
+  await save();
+  await syncNow({ only: "push:" + state.push.nonce });
+  await checkReceipt();
+}
+/** "Active" only after the service worker on this device really received our test alert. */
+async function checkReceipt() {
+  if (!state?.push?.nonce || !("caches" in window)) return;
+  const r = await (await caches.open("subvault-push-receipts")).match("receipt");
+  const got = r && (await r.json());
+  if (got?.test !== state.push.nonce) return;
+  state.push = { ...state.push, nonce: null, verifiedAt: got.at };
+  log("התראות", "התראת הניסיון הגיעה למכשיר");
+  await save();
+}
+async function pushOff() {
+  await gh().deleteSecret("SV_PUSH");
+  const reg = await navigator.serviceWorker?.getRegistration?.();
+  await (await reg?.pushManager?.getSubscription())?.unsubscribe();
+  state.push = null;
+  await save();
+}
+/** The cloud removes the subscription when the phone's push service says it no longer exists. */
+async function checkPushAlive() {
+  await checkReceipt().catch(() => {});
+  if (!state?.push?.target || !isGL()) return;
+  const names = await gh().secretNames().catch(() => null);
+  if (state && names && !names.includes("SV_PUSH")) { state.push = { lost: true }; await save(); }
+}
+navigator.serviceWorker?.addEventListener("message", (e) => {
+  if (e.data?.type !== "push" || !state) return;
+  if (e.data.test) checkReceipt(); else { loadedAt = 0; refreshQuietly(); }
+});
 
 const filtered = () => state.subs.filter((s) => (filter === "all" || s.status === filter) && E.norm(s.name).includes(E.norm(search)));
 const cardLabel = (slot) => state.cards.find((c) => c.slot === Number(slot))?.label;
@@ -877,15 +1131,15 @@ function byCardPanel() {
   const groups = I.perCard(sync.cards, { today: today() }).filter((g) => g.subs.length);
   if (!groups.length) return "";
   const dup = I.duplicates(groups);
-  return `<section class="panel"><h2>לפי כרטיס וחשבון</h2><p class="muted">חיובים חוזרים שזוהו בכל כרטיס בנפרד, בסכום שחויב בפועל בשקלים.</p>
+  return `<section class="panel full"><h2>לפי כרטיס וחשבון</h2><p class="muted">חיובים חוזרים שזוהו בכל כרטיס בנפרד, בסכום שחויב בפועל בשקלים.</p>
     ${dup.map((list) => `<p class="notice bad">אותו שירות מחויב ביותר מכרטיס אחד: <b>${esc(list[0].name)}</b> — ${list.map((x) => esc(cardName(x.card, x.account))).join(" + ")}</p>`).join("")}
-    ${groups
+    <div class="cards">${groups
       .map((g) => {
         const total = g.subs.reduce((a, x) => a + (x.monthlyILS || 0), 0);
         return `<div class="cardgroup"><div class="flex"><b class="grow">${esc(g.label)}${g.account ? " •••• " + esc(g.account) : ""}</b><span class="money">${esc(fmt(total, "ILS"))} לחודש</span></div>
-          ${g.subs.map((x) => `<div class="row"><div class="grow"><b>${esc(x.name)}</b><small dir="ltr">${esc(x.raw)}</small><small>${esc(periods[x.period])} · אחרון ${esc(dd(x.lastCharge))}${x.priceChange ? " · המחיר השתנה" : ""}</small></div><span class="money">${esc(ils(x.chargedILS))}</span></div>`).join("")}</div>`;
+          ${g.subs.map((x) => `<div class="row"><div class="grow"><b>${esc(x.name)}</b><small><span dir="ltr">${esc(x.raw)}</span></small><small>${esc(periods[x.period])} · אחרון ${esc(dd(x.lastCharge))}${x.priceChange ? " · המחיר השתנה" : ""}</small></div><span class="money">${esc(ils(x.chargedILS))}</span></div>`).join("")}</div>`;
       })
-      .join("")}</section>`;
+      .join("")}</div></section>`;
 }
 
 function notSubNote(s) {
@@ -939,7 +1193,7 @@ function subs() {
   return (
     byCardPanel() +
     candidateList() +
-    `<section class="panel"><div class="filters"><input id="search" placeholder="חיפוש…" value="${esc(search)}" aria-label="חיפוש"><select id="filter" aria-label="סינון"><option value="all">הכול</option>${Object.entries(statusLabel)
+    `<section class="panel full"><div class="filters"><input id="search" placeholder="חיפוש…" value="${esc(search)}" aria-label="חיפוש"><select id="filter" aria-label="סינון"><option value="all">הכול</option>${Object.entries(statusLabel)
       .filter(([k]) => k !== "candidate")
       .map(([k, v]) => `<option value="${k}" ${filter === k ? "selected" : ""}>${v}</option>`)
       .join("")}</select></div>
@@ -956,38 +1210,59 @@ function verifyPanel() {
   if (!card) return "";
   const name = COMPANIES[card.company]?.name || card.label;
   const steps = [
+    ...(v.phase === "wait" ? [["wait", "ממתין שהבדיקה הנוכחית תסתיים"]] : []),
     ["start", `מתחבר לאתר של ${name} בענן`],
     ...(v.sms ? [["code", `${name} שולחת לך קוד SMS · הזן אותו בחלון שנפתח`]] : []),
     ["done", "כניסה אמיתית לחשבון ושליפת החיובים"],
   ];
-  const order = ["start", "code", "done"];
+  const order = ["wait", "start", "code", "done"];
   const at = order.indexOf(v.phase === "ok" || v.phase === "fail" ? "done" : v.phase);
   const body =
     v.phase === "ok"
-      ? `<p class="notice ok"><b>החיבור ל${esc(name)} אומת${v.by === "sms" ? " בקוד SMS שכאל שלחה לך" : ""}.</b> נכנסנו לחשבון באמת ונשלפו ${v.count} חיובים${v.cards ? " מ-" + v.cards + " כרטיסים" : ""}.</p>`
+      ? `<p class="notice ok"><b>החיבור ל${esc(name)} אומת${v.by === "sms" ? (card.company === "visaCal" ? " בקוד SMS שכאל שלחה לך" : " בקוד SMS") : ""}.</b> נכנסנו לחשבון באמת ונשלפו ${v.count} חיובים${v.cards ? " מ-" + v.cards + (v.bank ? " חשבונות" : " כרטיסים") : ""}.</p>${v.bank ? `<div class="flex">${btn("לעובר ושוב", "bank", "", "primary small")}</div>` : ""}`
       : v.phase === "fail"
         ? `<p class="notice bad"><b>האימות נכשל.</b> ${esc(v.msg || "")}</p>${v.diag ? diagHtml({ diag: v.diag }) : ""}<div class="flex">${btn("שליחת קוד חדש ואימות מחדש", "verifycard", v.slot, "primary small")}${btn("עדכון פרטים", "editcard", v.slot, "ghost small")}</div>`
         : `<ol class="stages">${steps.map(([k, l], i) => `<li class="${order.indexOf(k) === at ? (k === "code" ? "otp cur" : "cur") : ""}"><span class="ico">${order.indexOf(k) < at ? "✓" : order.indexOf(k) === at ? "●" : "○"}</span>${esc(l)}</li>`).join("")}</ol>
-           <small class="muted">החשבון יסומן "מאומת" רק אחרי שהכניסה עם הקוד תצליח.</small>`;
+           ${otpWaiting()?.slot === v.slot ? otpButton() : ""}<small class="muted">החשבון יסומן "מאומת" רק אחרי שהכניסה עם הקוד תצליח.</small>`;
   return `<section class="panel" id="verifyPanel"><div class="flex"><h2 class="grow">אימות החיבור · ${esc(card.label)}</h2>${v.phase === "ok" || v.phase === "fail" ? btn("סגירה", "verifyclose", "", "ghost small") : ""}</div>${body}</section>`;
 }
+const startTarget = (only) => (only.startsWith("card:") ? verifyCard(Number(only.slice(5))) : syncNow({ only }));
 async function verifyCard(slot) {
   const card = state.cards.find((c) => c.slot === slot);
   if (!card || !isGL()) return syncNow({ only: "card:" + slot });
-  verifying = { slot, phase: "start", sms: card.company === "visaCal" && card.method === "quick", since: Date.now() };
+  if (queue.has("card:" + slot) || running.sync?.only === "card:" + slot) return;
+  verifying = { slot, phase: running.sync ? "wait" : "start", sms: card.company === "visaCal" && card.method === "quick", since: Date.now() };
   render();
-  await syncNow({ only: "card:" + slot });
+  const run = await syncNow({ only: "card:" + slot });
+  if (!state || !verifying || verifying.slot !== slot) return;
+  if (run?.blocked) { verifying = null; return render(); }
+  await finishVerify(run);
+}
+/** After the app was locked during a check: pick up the result of that same run. */
+async function resumeVerify() {
+  const v = state?.verify;
+  if (!v?.runId) return;
+  const run = await waitForRun("sync.yml", Date.now(), () => true, null, v.runId).catch(() => null);
+  if (!run || !state) return;
+  await loadData();
+  if (verifying?.slot === v.slot) await finishVerify(run);
+}
+/** Success is shown only when THIS run logged in to THIS account. */
+async function finishVerify(run) {
+  const slot = verifying.slot, card = state.cards.find((c) => c.slot === slot);
   const r = sync?.cards.find((c) => c.slot === slot);
-  if (!verifying || verifying.slot !== slot) return;
-  const fresh = r && Date.parse(r.checkedAt) >= verifying.since - 60 * 1000;
-  if (fresh && r.ok) {
-    verifying = { ...verifying, phase: "ok", by: r.verifiedBy, count: r.txns.length, cards: (r.accounts || []).length };
+  const mine = r && run?.id && String(r.runId) === String(run.id);
+  if (mine && r.ok) {
+    verifying = { ...verifying, phase: "ok", by: r.verifiedBy, count: r.txns.length, cards: (r.accounts || []).length, bank: !!r.bank };
     log(card.label, r.verifiedBy === "sms" ? "החיבור אומת בכניסה אמיתית עם קוד SMS" : "החיבור אומת בכניסה אמיתית");
+    if (r.bank && !state.watch) { state.watch = { on: true, n: "best" }; log(card.label, "עדכון אוטומטי של העו״ש הופעל"); }
+    applyWatch().catch(() => {});
   } else {
-    const msg = !fresh ? syncError || "הבדיקה לא הסתיימה. נסה שוב." : (verifying.sms && r.errorType === "INVALID_PASSWORD" ? "כאל לא קיבלה את תעודת הזהות או את 4 הספרות ולא שלחה קוד." + (r.calSaid ? ` כאל השיבה: "${r.calSaid}".` : "") + " בדוק שהספרות הן של כרטיס פעיל שלך בכאל (כמו שאתה מזין באפליקציה של כאל)." : CARD_ERRORS[r.errorType]) || "שגיאה: " + (r.errorMessage || r.errorType);
-    verifying = { ...verifying, phase: "fail", msg, diag: fresh ? r.diag : null };
+    const msg = !mine ? syncError || "הבדיקה לא הסתיימה. נסה שוב." : (verifying.sms && r.errorType === "INVALID_PASSWORD" ? "כאל לא קיבלה את תעודת הזהות או את 4 הספרות ולא שלחה קוד." + (r.calSaid ? ` כאל השיבה: "${r.calSaid}".` : "") + " בדוק שהספרות הן של כרטיס פעיל שלך בכאל (כמו שאתה מזין באפליקציה של כאל)." : CARD_ERRORS[r.errorType]) || "שגיאה: " + (r.errorMessage || r.errorType);
+    verifying = { ...verifying, phase: "fail", msg, diag: mine ? r.diag : null };
     log(card.label, "האימות נכשל: " + msg);
   }
+  state.verify = null;
   await save();
   render();
 }
@@ -1002,7 +1277,7 @@ function cardStatus(card) {
   const quick = card.company === "visaCal" && card.method === "quick";
   if (!r || (card.addedAt && Date.parse(r.checkedAt) < Date.parse(card.addedAt) && !r.skipped))
     return `<span class="tag warn">ממתין לאימות</span><small>${quick ? "יאומת כשכאל תשלח לך קוד SMS ותזין אותו באפליקציה" : "יאומת בכניסה האמיתית הראשונה שתצליח"}</small>`;
-  if (r.ok) return `<span class="tag ok">${r.verifiedBy === "sms" ? "אומת בקוד SMS" : "מחובר ומאומת"}</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.txns.length} חיובים ב-13 חודשים${r.needsManual ? " · בסנכרון היומי האוטומטי לא נבדק (צריך קוד SMS): לחץ \"סנכרון\"" : ""}</small>`;
+  if (r.ok) return `<span class="tag ok">${r.verifiedBy === "sms" ? "אומת בקוד SMS" : "מחובר ומאומת"}</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.txns.length} חיובים ב-13 חודשים${r.needsManual ? " · לא נבדק אוטומטית (צריך קוד SMS): לחץ \"סנכרון\"" : ""}</small>`;
   if (r.errorType === "NEEDS_MANUAL") return `<span class="tag warn">ממתין לאימות</span><small>לחץ "סנכרון" ליד החשבון והזן את קוד ה-SMS מכאל</small>`;
   const unknownPage = /UNKNOWN_ERROR/.test(r.errorMessage || "");
   const msg = CARD_ERRORS[r.errorType] || (unknownPage ? (card.company === "visaCal" && card.method !== "quick" ? "אחרי הכניסה האתר הציג מסך לא מוכר (לרוב בקשת קוד SMS או שינוי בממשק). בכאל מומלץ לעבור לכניסה עם תעודת זהות + 4 ספרות + קוד SMS: עדכון פרטים." : "אחרי הכניסה האתר הציג מסך לא מוכר. ביומן הריצה מופיע תיאור המסך (שורות cal-diag) לאבחון.") : "שגיאה: " + (r.errorMessage || r.errorType));
@@ -1023,12 +1298,14 @@ function targetName(only) {
 /** A sync button for one connection: only that account is checked, the rest keep their last data. */
 function syncBtn(target) {
   const busy = running.sync && running.sync.only === target;
+  if (queue.has(target)) return `<button type="button" class="secondary small" disabled>בתור…</button>`;
   if (busy) return `<button type="button" class="secondary small" disabled>מסתנכרן…</button>`;
-  return `<button type="button" class="secondary small" data-action="syncone" data-id="${esc(target)}" ${running.sync ? "disabled" : ""}>סנכרון</button>`;
+  return `<button type="button" class="secondary small" data-action="syncone" data-id="${esc(target)}">סנכרון</button>`;
 }
 function accounts() {
   if (!state.gh || !state.dataKey) return `<p class="notice warn">קודם יש לחבר את המאגר הפרטי. ${btn("להגדרה", "setup", "", "primary small")}</p>`;
   return (
+    codeUpdatePanel() +
     verifyPanel() +
     `<section class="panel"><div class="flex"><h2 class="grow">בנקים וכרטיסי אשראי</h2><span class="tag">${state.cards.length}/10</span></div>
       <p class="muted">חיבור דרך אתר חברת האשראי עם הספרייה הפתוחה israeli-bank-scrapers. הפרטים נשמרים מוצפנים בכספת הסודות של המאגר בלבד — לא בטלפון ולא בקבצים.</p>
@@ -1051,7 +1328,7 @@ function cancelPage() {
     (() => {
       const t = savingsTotal();
       return state.subs.some((x) => x.status === "cancelled")
-        ? `<div class="hero"><span>חסכת עד היום (חיובים שלא ירדו, מאומת מול הכרטיס)</span><strong>${esc(fmt(t.saved, "ILS"))}</strong><div class="stats"><span><b>${esc(fmt(t.perYear, "ILS"))}</b>חיסכון צפוי בשנה</span><span><b>${state.subs.filter((x) => x.status === "cancelled").length}</b>בוטלו</span></div></div>`
+        ? `<div class="hero full"><span>חסכת עד היום (חיובים שלא ירדו, מאומת מול הכרטיס)</span><strong>${esc(fmt(t.saved, "ILS"))}</strong><div class="stats"><span><b>${esc(fmt(t.perYear, "ILS"))}</b>חיסכון צפוי בשנה</span><span><b>${state.subs.filter((x) => x.status === "cancelled").length}</b>בוטלו</span></div></div>`
         : "";
     })() +
     `<section class="panel"><h2>מעקב ואימות ביטולים</h2>
@@ -1068,7 +1345,7 @@ function cancelPage() {
          </div><div class="flex">${s.status === "requested" ? btn("המשך ביטול", "startcancel", s.id, "secondary small") + btn("סימון כבוטל", "markcancelled", s.id, "primary small") : btn("פרטים", "edit", s.id, "ghost small")}</div></div>`;
      }).join("") : empty("אין ביטולים בתהליך", "בחר מנוי ולחץ ״ביטול״.")}</section>` +
     `<section class="panel"><h2>בקשות שנשלחו</h2>${state.outbox.length ? state.outbox.slice(0, 20).map((o) => `<div class="row"><div class="grow"><b>${esc(o.service)}</b><small>${esc(when(o.at))} · אל ${esc(o.to)} · מ-${esc(mailLabel(o.slot))}</small>${o.result?.messageId ? `<small>Message-ID: ${esc(o.result.messageId)}</small>` : ""}</div><span class="tag ${o.status === "sent" ? "ok" : o.status === "failed" ? "bad" : "warn"}">${o.status === "sent" ? "נשלח ואומת" : o.status === "failed" ? "נכשל" : "בשליחה…"}</span></div>`).join("") : empty("לא נשלחו בקשות")}</section>` +
-    `<section class="panel"><h2>יומן פעילות</h2>${state.logs.slice(0, 40).map((x) => `<div class="row"><div class="grow"><b>${esc(x.name)}</b><small>${esc(x.action)}</small></div><small>${esc(when(x.time))}</small></div>`).join("") || empty("אין פעולות")}</section>`
+    `<section class="panel"><details><summary><b>יומן פעילות</b></summary>${state.logs.slice(0, 40).map((x) => `<div class="row"><div class="grow"><b>${esc(x.name)}</b><small>${esc(x.action)}</small></div><small>${esc(when(x.time))}</small></div>`).join("") || empty("אין פעולות")}</details></section>`
   );
 }
 
@@ -1109,6 +1386,8 @@ function settings() {
       ? `<section class="panel"><h2>הצפנת נתוני הסנכרון</h2><p class="muted">התוצאות מהבנקים ומהמייל נשמרות בענן רק מוצפנות (AES-256-GCM) במפתח שנמצא בכספת שלך ובמשתנה מוסתר במאגר.</p>${btn("החלפת מפתח הצפנה", "rotatekey", "", "ghost")}</section>`
       : "") +
     `<section class="panel"><h2>פרטים לבקשות ביטול</h2><p class="muted">השם שיופיע במייל הביטול כדי שהספק יזהה אותך. נשלח לענן מוצפן.</p>${btn("עריכה", "profile", "", "ghost")}</section>` +
+    `<section class="panel"><h2>מסך</h2><p class="muted">הפריסה מתאימה את עצמה לטלפון, טאבלט ומחשב. בטלוויזיה הטקסט גדול יותר והחיצים בשלט עוברים בין הכפתורים.</p><div class="seg">${[["auto", "אוטומטי"], ["tv", "טלוויזיה"], ["normal", "רגיל"]].map(([k, l]) => `<button type="button" class="${tvChoice() === k ? "on" : ""}" aria-pressed="${tvChoice() === k}" data-action="setscreen" data-id="${k}">${l}</button>`).join("")}</div></section>` +
+    `<section class="panel"><h2>העברה למכשיר נוסף</h2><p class="muted">קובץ הכספת מוצפן ונפתח רק עם הסיסמה שלך. במכשיר החדש בחר "יש לי כספת במכשיר אחר". אל תקים שם חיבור חדש: הוא יחליף את מפתח ההצפנה של המכשיר הזה. נתוני הבנקים משותפים לשני המכשירים, אבל אישור מנוי במכשיר אחד לא עובר לשני.</p>${btn("שמירת קובץ כספת", "exportvault", "", "ghost")}</section>` +
     `<section class="panel"><h2>גיבוי</h2><div class="flex">${btn("גיבוי מנויים (ללא סודות)", "export", "", "ghost")}${btn("ייבוא מהגרסה הקודמת", "import", "", "ghost")}</div></section>` +
     `<section class="panel"><details><summary><b>מה נשמר איפה</b></summary>
       <dl class="kv"><dt>בטלפון</dt><dd>כספת מוצפנת בלבד: טוקן, מפתח הצפנה, מנויים, יומן.</dd>
@@ -1116,7 +1395,7 @@ function settings() {
       <dt>ענף data במאגר</dt><dd>קבצים מוצפנים בלבד: תוצאות סנכרון, קבלות שליחה, בקשת קוד SMS.</dd>
       <dt>יומן הריצה ב-GitLab</dt><dd>שלבים ותוצאות. סיסמאות, תעודות זהות וטוקנים מוסתרים ב-[MASKED].</dd></dl></details></section>` +
     `<section class="panel"><h2>אזור מסוכן</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-" + SVC(), "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
-    `<p class="muted">Subvault 3.7.1 · <a href="LICENSE.txt" target="_blank" rel="noopener">רישיון</a> · <a href="THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">רכיבי צד שלישי</a></p>`
+    `<p class="muted full">Subvault 4.0.0 · <a href="LICENSE.txt" target="_blank" rel="noopener">רישיון</a> · <a href="THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">רכיבי צד שלישי</a></p>`
   );
 }
 
@@ -1249,7 +1528,7 @@ function cardDialog(slot, preset, method) {
     `<p class="notice">הזן את <b>אותם פרטים שאתה מזין באתר או באפליקציה של ${esc(C.name)}</b>. הפרטים מוצפנים כבר בטלפון ונשמרים רק בכספת הסודות של המאגר הפרטי שלך. אי אפשר לקרוא אותם בחזרה, גם לא מהאפליקציה.</p>
      ${methodPick}${fields}
      <label for="label">שם לתצוגה (לא חובה)</label><small>שם שתזהה בו את החשבון ברשימה, למשל "הכרטיס שלי". לא נשלח לאף אחד.</small><input id="label" name="label" maxlength="40" value="${esc(existing?.label || "")}" placeholder="${esc(C.name)}">
-     <p class="muted">${C.kind === "bank" ? "מחשבון הבנק המערכת מזהה הוראות קבע וחיובים ישירים." : "מהכרטיס המערכת מזהה חיובים חוזרים."} האימות הוא כניסה אמיתית לאתר של ${esc(C.name)} בבדיקה הראשונה. רק אם היא מצליחה החשבון יסומן "מחובר ומאומת".</p>`,
+     <p class="muted">${C.kind === "bank" ? "מחשבון הבנק נמשכים היתרה וכל התנועות, ומזוהות הוראות קבע וחיובים ישירים." : "מהכרטיס המערכת מזהה חיובים חוזרים."} האימות הוא כניסה אמיתית לאתר של ${esc(C.name)} בבדיקה הראשונה. רק אם היא מצליחה החשבון יסומן "מחובר ומאומת".</p>`,
     submitBtn(existing ? "עדכון ובדיקה" : "חיבור ובדיקה"),
     async (d) => {
       const secret = { company: co, label: String(d.get("label") || "").trim() || C.name };
@@ -1291,7 +1570,7 @@ function pickCard(bank) {
   const opt = (k) => `<button type="button" class="secondary choice" data-action="pickco" data-id="${k}"><b>${esc(COMPANIES[k].name)}</b>${COMPANIES[k].site ? `<small dir="ltr">${COMPANIES[k].site}</small>` : ""}</button>`;
   open(
     "חיבור חשבון · שלב 2" + (B ? " · " + B.name : ""),
-    (B ? `<h3>חשבון הבנק</h3><div class="choices"><button type="button" class="secondary choice" data-action="pickco" data-id="${bank}"><b>חשבון העו״ש ב${esc(B.name)}</b><small>הוראות קבע וחיובים ישירים</small></button></div>` : "") +
+    (B ? `<h3>חשבון הבנק</h3><div class="choices"><button type="button" class="secondary choice" data-action="pickco" data-id="${bank}"><b>חשבון העו״ש ב${esc(B.name)}</b><small>יתרה, כל התנועות, והתראה כשכסף נכנס או יורד</small></button></div>` : "") +
       `<h3>כרטיס אשראי · איזו חברה כתובה על הכרטיס?</h3>
        <p class="notice">Visa או Mastercard הם רק סוג הכרטיס. חפש את <b>שם החברה</b>: כאל, ישראכרט, MAX או אמריקן אקספרס. הוא מופיע על הכרטיס, בהודעות ה-SMS על עסקאות ובאפליקציה שבה אתה רואה את החיובים.</p>
        <div class="choices">${main.map(opt).join("")}</div>
@@ -1455,13 +1734,13 @@ document.addEventListener("click", async (e) => {
       case "forgot":
         open("שכחתי סיסמה", `<p>אין דרך לשחזר את הכספת. אפשר למחוק אותה ולהתחיל מחדש: הכרטיסים והתיבות נשארים במאגר, והמנויים שזוהו יחזרו בסנכרון הבא. מנויים שהוספת ידנית יימחקו.</p><label class="check"><input type="checkbox" required> מחק את הכספת מהמכשיר</label>`, submitBtn("מחיקה והתחלה מחדש"), () => { vault.wipe(); close(); showLock(); }, { locked: false });
         break;
-      case "setup": case "home": case "subs": case "accounts": case "cancel": case "settings":
+      case "setup": case "home": case "bank": case "subs": case "accounts": case "cancel": case "settings":
         go(a);
         break;
       case "connect": connectDialog(); break;
       case "connectgh": connectGithubDialog(); break;
       case "sync": close(); syncNow(); break;
-      case "syncone": id.startsWith("card:") ? verifyCard(Number(id.slice(5))) : syncNow({ only: id }); break;
+      case "syncone": startTarget(id); break;
       case "verifycard": verifyCard(Number(id)); break;
       case "verifyclose": verifying = null; render(); break;
       case "setlock":
@@ -1484,11 +1763,51 @@ document.addEventListener("click", async (e) => {
         if (!pendingCode) break;
         state.gh.approvedCode = pendingCode.version + ":" + pendingCode.hash;
         await save();
+        if (id?.startsWith("run:")) $("#formError").textContent = "מתקין את העדכון…";
         await ensureGitLabCode();
         toast("קוד הסנכרון עודכן");
         render();
+        if (id?.startsWith("run:")) { close(); startTarget(id.slice(4)); }
         break;
       case "lock": relock(); break;
+      case "enterotp": otpWaiting() ? otpDialog(pendingOtp) : toast("הקוד כבר לא בתוקף. הפעל סנכרון חדש"); break;
+      case "movefilter": moveFilter = id; moveCount = 40; render(); break;
+      case "moremoves": moveCount += 40; render(); break;
+      case "setwatch":
+        state.watch = { ...(state.watch || {}), on: id !== "off", n: id === "best" ? "best" : Number(id) || state.watch?.n || "best" };
+        await save();
+        await applyWatch();
+        break;
+      case "watchretry": {
+        const b = bankCards()[0];
+        state.watch = { on: true, n: state.watch?.n || "best" };
+        await save();
+        if (b) startTarget("card:" + b.slot); // a fresh login clears the pause; the next automatic check then tries once
+        break;
+      }
+      case "pushon": await pushOn(); break;
+      case "pushtest": await pushTest(); break;
+      case "pushoff": await pushOff(); break;
+      case "pushdetails":
+        state.push.target = { ...state.push.target, details: b.checked };
+        await gh().putSecret("SV_PUSH", JSON.stringify(state.push.target));
+        await save();
+        toast(b.checked ? "ההתראה תציג סכום ותיאור" : "ההתראה תציג רק שיש תנועה חדשה");
+        break;
+      case "setscreen": setTv(id); render(); break;
+      case "exportvault": {
+        const url = URL.createObjectURL(new Blob([vault.exportEncrypted()], { type: "application/json" }));
+        const l = document.createElement("a");
+        l.href = url;
+        l.download = "subvault-vault.json";
+        l.click();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        break;
+      }
+      case "importvault":
+        open("פתיחת כספת ממכשיר אחר", `<p>במכשיר הקיים: הגדרות ← "העברה למכשיר נוסף". העבר לכאן את הקובץ ובחר אותו. הוא נפתח רק עם סיסמת הכספת שלך.</p><label for="vfile">קובץ הכספת</label><input id="vfile" name="vfile" type="file" accept=".json,application/json" required>`, submitBtn("המשך") + `<button type="button" class="ghost" data-action="backtolock">חזרה</button>`, async (d) => { vault.importEncrypted(await d.get("vfile").text()); showLock(); }, { locked: true });
+        break;
+      case "backtolock": showLock(); break;
       case "addcard": cardDialog(null); break;
       case "pickbank": pickCard(id); break;
       case "pickco": cardDialog(null, id); break;
@@ -1505,6 +1824,8 @@ document.addEventListener("click", async (e) => {
         if (isCard) state.cards = state.cards.filter((x) => x.slot !== slot);
         else state.mails = state.mails.filter((x) => x.slot !== slot);
         log(item.label || item.address, "הוסר והסוד נמחק מ-" + SVC());
+        if (sync && isCard) sync.cards = sync.cards.filter((x) => x.slot !== slot);
+        applyWatch().catch(() => {});
         await save();
         break;
       }
@@ -1597,6 +1918,7 @@ document.addEventListener("click", async (e) => {
         state.cards = [];
         state.mails = [];
         state.dataKey = null;
+        state.watch = state.push = state.verify = null;
         sync = null;
         log(SVC(), "כל הסודות נמחקו");
         await save();
@@ -1619,7 +1941,7 @@ if ("serviceWorker" in navigator && location.protocol === "https:") {
   // a new version takes over by itself: reload once so the phone never keeps running old code
   const hadController = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.addEventListener("controllerchange", () => {
-    if (hadController && !running.sync && !reloading) { reloading = true; location.reload(); }
+    if (hadController && !running.sync && !modal.open && !reloading) { reloading = true; location.reload(); }
   });
   navigator.serviceWorker.register("sw.js").then((reg) => {
     document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && reg.update().catch(() => {}));

@@ -181,6 +181,8 @@
   }
 
   /** Normalises israeli-bank-scrapers transactions to engine rows (debits only, no installments/pending). */
+  // Bank and card dates arrive as midnight in Israel, which is the previous day in UTC: use the Israeli calendar day.
+  const ilDay = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v)) || Number.isNaN(Date.parse(v)) ? String(v).slice(0, 10) : new Date(v).toLocaleDateString("sv-SE", { timeZone: "Asia/Jerusalem" }));
   function fromScraper(txns) {
     return (txns || [])
       .filter((t) => t && t.status === "completed" && t.type !== "installments" && !t.installments && typeof t.description === "string" && t.description.trim())
@@ -193,7 +195,7 @@
         const payee = /^לטובת:?\s*([^.]{2,80})\./.exec(memo);
         const generic = /^(הוראת[-\s]?קבע|הו["״]?ק|חיוב לפי הרשאה|הרשאה לחיוב|העב['׳]?|העברה|הע\.)/.test(desc);
         return {
-          date: String(t.date).slice(0, 10),
+          date: ilDay(t.date),
           merchant: generic && payee ? payee[1].trim() : desc,
           desc,
           memo,

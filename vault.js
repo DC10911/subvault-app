@@ -76,6 +76,16 @@ export async function lock() {
   key = null;
 }
 
+/** The vault as it is stored: encrypted. Opening it on another device needs the same passphrase. */
+export const exportEncrypted = () => localStorage.getItem(STORE);
+export function importEncrypted(text) {
+  let r;
+  try { r = JSON.parse(text); } catch {}
+  const iter = r?.kdf?.iter;
+  if (r?.v !== 3 || typeof r.ct !== "string" || typeof r.iv !== "string" || typeof r.kdf?.salt !== "string" || iter !== ITER) throw new Error("זה לא קובץ כספת של Subvault");
+  localStorage.setItem(STORE, JSON.stringify({ v: 3, kdf: { alg: "PBKDF2-SHA256", iter, salt: r.kdf.salt }, iv: r.iv, ct: r.ct }));
+}
+
 export function wipe() {
   key = null;
   localStorage.removeItem(STORE);

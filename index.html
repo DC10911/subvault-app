@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://api.github.com https://gitlab.com; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'" />
   <meta name="referrer" content="no-referrer" />
-  <meta name="theme-color" content="#4d43df" />
+  <meta name="theme-color" content="#dfe7da" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-title" content="Subvault" />
   <title>Subvault · המנויים שלי</title>
@@ -14,9 +14,9 @@
   <link rel="apple-touch-icon" href="icons/icon-192.png" />
   <link rel="stylesheet" href="style.css" />
 </head>
-<body>
+<body class="locked">
   <header class="top">
-    <div class="brand"><span class="logo">S</span><b>Subvault</b></div>
+    <div class="brand"><b>Subvault</b></div>
     <button id="lockBtn" class="ghost small" hidden>נעילה</button>
   </header>
 
@@ -24,8 +24,9 @@
     <noscript>נדרש JavaScript</noscript>
   </main>
 
-  <nav id="nav" hidden>
+  <nav id="nav" aria-label="ניווט ראשי" hidden>
     <button data-page="home"><svg viewBox="0 0 24 24"><path d="M3 10L12 3L21 10V21H15V14H9V21H3Z"/></svg><span>בית</span></button>
+    <button data-page="bank"><svg viewBox="0 0 24 24"><path d="M7 4V18 M3 14L7 18L11 14 M17 20V6 M13 10L17 6L21 10"/></svg><span>עו״ש</span></button>
     <button data-page="subs"><svg viewBox="0 0 24 24"><path d="M4 5H20V19H4Z M8 10H16 M8 14H13"/></svg><span>מנויים</span></button>
     <button data-page="accounts"><svg viewBox="0 0 24 24"><path d="M2 6H22V19H2Z M2 10H22 M6 15H10"/></svg><span>חשבונות</span></button>
     <button data-page="cancel"><svg viewBox="0 0 24 24"><path d="M21 12A9 9 0 1 1 12 3A9 9 0 0 1 21 12 M8 12L11 15L16 9"/></svg><span>ביטולים</span></button>
