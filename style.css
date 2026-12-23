@@ -76,3 +76,6 @@ table.charges th,table.charges td{padding:6px 4px;border-bottom:1px solid var(--
 table.charges td[dir=ltr]{text-align:left;word-break:break-all}
 .cardgroup{border:1px solid var(--line);border-radius:14px;padding:10px 12px;margin:10px 0}
 .cardgroup .row{padding:8px 0}
+.seg{display:flex;gap:6px;margin:6px 0 10px;flex-wrap:wrap}
+.seg button{flex:1 1 140px;background:transparent;color:inherit;border:1px solid var(--line);border-radius:12px;padding:10px 8px;font-weight:600;min-height:44px}
+.seg button.on{border-color:var(--brand);background:color-mix(in srgb,var(--brand) 12%,transparent);color:var(--brand)}

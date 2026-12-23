@@ -1,0 +1,63 @@
+SUBVAULT PERSONAL SOURCE-AVAILABLE LICENSE
+Version 1.0 — 2026
+
+Copyright (c) 2026 The Subvault copyright holder (GitHub account "DC10911").
+All rights reserved.
+
+1. DEFINITIONS
+   "Software" means Subvault: the web application, the cloud sync code, the merchant catalog, the
+   documentation and every file in this repository, except the third-party components listed in
+   THIRD_PARTY_NOTICES.txt, which remain under their own licenses.
+   "Owner" means the copyright holder named above.
+   "You" means any person or entity that obtains a copy of the Software.
+
+2. WHAT YOU MAY DO
+   2.1 View and read the source code.
+   2.2 Use the Software for your own personal, non-commercial management of your own subscriptions.
+   2.3 Make private changes for that personal use only.
+
+3. WHAT YOU MAY NOT DO WITHOUT THE OWNER'S PRIOR WRITTEN PERMISSION
+   3.1 Distribute, publish, sublicense, sell, rent or lend the Software or any part or modified version of it.
+   3.2 Offer the Software, or a service built on it, to others — hosted, as a SaaS, white-labelled or otherwise.
+   3.3 Use the Software, or any part of it, in a commercial product or for any commercial purpose.
+   3.4 Remove or alter this license, copyright notices or attributions.
+   3.5 Use the names "Subvault", its logo or its look in a way that suggests endorsement by the Owner.
+   Publishing the repository on GitHub does not grant any of these rights (other than those that
+   GitHub's Terms of Service give users to view and fork public repositories on GitHub itself).
+
+4. THIRD-PARTY COMPONENTS
+   The Software uses open-source components (see THIRD_PARTY_NOTICES.txt). Each is licensed by its
+   own authors under its own license. Nothing in this license restricts rights those licenses grant.
+
+5. BANKS, CARD COMPANIES AND E-MAIL PROVIDERS
+   The Software signs in to bank, credit-card and e-mail accounts with credentials that you provide,
+   to accounts that are yours. You are solely responsible for making sure that this use complies with
+   the terms of those providers and with applicable law. The Software is not affiliated with, endorsed
+   by or approved by any bank, card company, e-mail provider or subscription service it mentions.
+   Names and trademarks of such companies belong to their owners and are used only to identify them.
+
+6. NO FINANCIAL OR LEGAL ADVICE
+   Detected subscriptions, amounts, savings and cancellation messages are produced automatically and
+   may be wrong or incomplete. Always confirm with the provider. Cancellation requests sent by the
+   Software are sent in your name and on your instruction.
+
+7. NO WARRANTY
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+   NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY,
+   SECURITY AND NON-INFRINGEMENT.
+
+8. LIMITATION OF LIABILITY
+   TO THE MAXIMUM EXTENT PERMITTED BY LAW, IN NO EVENT SHALL THE OWNER BE LIABLE FOR ANY CLAIM, DAMAGES
+   OR OTHER LIABILITY — INCLUDING LOSS OF DATA, FUNDS, ACCESS TO ACCOUNTS, OR CHARGES BY ANY PROVIDER —
+   ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.
+
+9. TERMINATION
+   Any breach of this license ends your rights under it automatically. Sections 5–8 survive termination.
+
+10. GOVERNING LAW
+   This license is governed by the laws of the State of Israel. The competent courts in Tel Aviv-Yafo
+   have exclusive jurisdiction.
+
+11. COMMERCIAL LICENSES
+   The Owner may grant other licenses, including commercial ones, separately and in writing.
+   Contact the Owner through the GitHub account named above.

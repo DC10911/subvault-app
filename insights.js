@@ -29,6 +29,31 @@
   }
 
   /**
+   * What a recurring debit really is. Bank statements mix subscriptions with things that are not:
+   * the monthly credit-card bill (its contents come from the card connection), loans, savings, transfers
+   * to people, cash, fees and taxes. Those are excluded, each with the reason shown to the user.
+   * Utilities / insurance / schools are "bill": a fixed obligation, listed separately from subscriptions.
+   */
+  const EXCLUDE = [
+    [/^(מסטרקרד|מאסטרקארד|ויזה|visa|כאל|ויזה כאל|ישראכרט|אמריקן|אמקס|american express|מקס\s*איט|מקס\s*פיננסים|max\s*it|לאומי קארד|דיינרס|diners)(?![א-תa-z])|כרטיס(י)?\s*אשראי|חיוב\s*כרטיס|תשלום\s*לכרטיס/i, "card", "חיוב חודשי של כרטיס אשראי. מה שבתוכו מופיע בפירוט של הכרטיס עצמו"],
+    [/הלוואה|משכנתא|משכנתה|החזר\s*הלו|פרעון|פירעון/, "loan", "החזר הלוואה / משכנתא"],
+    [/חיסכון|חסכון|פיקדון|פקדון|ני["״]?ע|ניירות\s*ערך|קופת\s*גמל|קרן\s*השתלמות|השקעה/, "saving", "חיסכון / השקעה"],
+    [/^העב|^העברה|^הע\.|^ביט(?![א-תa-z])|\bbit\b|פייבוקס|paybox|^שיק|^צ['׳]ק|כספומט|משיכ(ה|ת)\s*מזומן|מזומן/i, "transfer", "העברה לאדם / מזומן / שיק"],
+    [/עמלה|ריבית|דמי\s*ניהול\s*חשבון|מס\s*הכנסה|ביטוח\s*לאומי|מע["״]?מ|מס\s*שבח|קנס/, "fee", "עמלה / ריבית / מס"],
+    [/משכורת|קצבה|קצבת|החזר\s*מס|זיכוי/, "income", "הכנסה / החזר"],
+  ];
+  const BILL = /ארנונה|חשמל|חברת\s*החשמל|תאגיד\s*מים|מי\s|מים(?![א-תa-z])|גז(?![א-תa-z])|סופרגז|אמישראגז|פזגז|ועד\s*בית|ביטוח|הפניקס|הראל|מגדל|כלל(?![א-תa-z])|מנורה|איילון|הכשרה|ליברה|ישיר(?![א-תa-z])|קופת\s*חולים|מכבי|כללית|מאוחדת|לאומית|גן(?![א-תa-z])|גנים|צהרון|מעון|חוג|בית\s*ספר|אגרה|רשות|עירית|עיריית|מועצה|דמי\s*כרטיס/;
+
+  function classify(row) {
+    const text = [row.desc || row.raw || row.name || row.merchant || "", row.merchant || "", row.memo || ""].join(" ");
+    const svc = identify(row.merchant || row.raw || row.name || "");
+    if (svc) return { kind: svc.recurring === false ? "excluded" : "subscription", reason: svc.recurring === false ? "רכישות חוזרות, לא מנוי" : "", category: svc.category || "" };
+    for (const [re, cat, reason] of EXCLUDE) if (re.test(text)) return { kind: "excluded", reason, category: cat };
+    if (BILL.test(text)) return { kind: "bill", reason: "הוראת קבע / חשבון קבוע", category: "bill" };
+    return { kind: "subscription", reason: "", category: "" };
+  }
+
+  /**
    * Recurring charges per PHYSICAL card: one card-company login can hold several cards,
    * each reported as its own account (last 4 digits), so detection runs per (login, account).
    * cards: [{slot, label, company, txns:[engine rows with .account]}]
@@ -40,8 +65,10 @@
       const accounts = [...new Set(rows.map((t) => t.account || ""))];
       for (const account of accounts) {
         const mine = rows.filter((t) => (t.account || "") === account);
-        const subs = E.detect(mine, { today, source: "כרטיס · " + c.label }).map((d) => enrich(d, mine, { slot: c.slot, label: c.label, account }));
-        out.push({ slot: c.slot, label: c.label, company: c.company, account, subs, charges: mine.length });
+        const all = E.detect(mine, { today, source: "כרטיס · " + c.label }).map((d) => enrich(d, mine, { slot: c.slot, label: c.label, account }));
+        const subs = all.filter((x) => x.kind !== "excluded");
+        const excluded = all.filter((x) => x.kind === "excluded");
+        out.push({ slot: c.slot, label: c.label, company: c.company, account, subs, excluded, charges: mine.length });
       }
     }
     return out;
@@ -53,7 +80,7 @@
     const charges = rows
       .filter((t) => E.merchantKey(t.merchant) === key && t.currency === d.currency)
       .sort((a, b) => b.date.localeCompare(a.date))
-      .map((t) => ({ date: t.date, raw: t.merchant, amount: t.amount, currency: t.currency, charged: typeof t.charged === "number" ? t.charged : t.currency === "ILS" ? t.amount : null }));
+      .map((t) => ({ date: t.date, raw: t.merchant, desc: t.desc || "", memo: t.memo || "", amount: t.amount, currency: t.currency, charged: typeof t.charged === "number" ? t.charged : t.currency === "ILS" ? t.amount : null }));
     const last = charges[0];
     const chargedILS = last && last.charged != null ? last.charged : null;
     const svc = identify(d.name);
@@ -66,12 +93,18 @@
       }
     }
     const perMonth = PER_MONTH[d.period] || 1;
+    const cls = classify({ merchant: d.name, desc: last?.desc, memo: last?.memo });
     return {
       ...d,
+      kind: cls.kind,
+      reason: cls.reason,
+      category: cls.category,
+      desc: last?.desc || "",
+      memo: last?.memo || "",
       raw: d.name,
       key,
       service: svc,
-      name: svc && !svc.ambiguous ? svc.name : d.name,
+      name: svc && !svc.ambiguous ? (svc.nameHe && /[א-ת]/.test(d.name) ? svc.nameHe : svc.name) : d.name,
       card: card.slot,
       cardLabel: card.label,
       account: card.account,
@@ -153,6 +186,6 @@
     return hits[0] || null;
   }
 
-  root.Insights = { perCard, enrich, duplicates, receiptFor, savings, confirmationFor, identify, PER_MONTH };
+  root.Insights = { perCard, enrich, classify, duplicates, receiptFor, savings, confirmationFor, identify, PER_MONTH };
   if (typeof module !== "undefined") module.exports = root.Insights;
 })(typeof window !== "undefined" ? window : globalThis);
