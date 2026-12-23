@@ -234,3 +234,4 @@ a.btn.secondary{background:var(--line);color:var(--ink)}
 .steps .btn{display:flex;width:fit-content;margin-top:.5rem}
 .filepick{display:flex;flex-direction:column;align-items:center;gap:.75rem;border:2px dashed var(--edge);border-radius:1.5rem;padding:1.5rem 1rem;text-align:center;cursor:pointer;margin:1rem 0;overflow-wrap:anywhere}.filepick b{background:var(--act);color:var(--on);border-radius:var(--r);padding:.75rem 1.75rem}
 @media (max-width:359px){.tile{padding:.75rem}.mark{width:1.75rem;height:1.75rem;font-size:1rem}.tile b{font-size:1rem}.tile .thead{gap:.375rem}}
+.biobtn{width:100%;min-height:4rem;font-size:1.15rem}

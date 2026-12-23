@@ -9,6 +9,7 @@ const b64 = (u8) => btoa(String.fromCharCode(...new Uint8Array(u8)));
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 export const enc = { b64, unb64 };
 
+const BIO = "subvault-bio";
 let key = null, salt = null, writing = Promise.resolve();
 
 async function derive(pass, s, iter = ITER) {
@@ -57,6 +58,7 @@ export async function changePass(oldPass, newPass, state) {
   await writing.catch(() => {});
   salt = crypto.getRandomValues(new Uint8Array(16));
   key = await derive(newPass, salt);
+  bioRemove(); // it opened the old key
   return save(state);
 }
 
@@ -84,11 +86,79 @@ export function importEncrypted(text) {
   const iter = r?.kdf?.iter;
   if (r?.v !== 3 || typeof r.ct !== "string" || typeof r.iv !== "string" || typeof r.kdf?.salt !== "string" || iter !== ITER) throw new Error("זה לא קובץ כספת של Subvault");
   localStorage.setItem(STORE, JSON.stringify({ v: 3, kdf: { alg: "PBKDF2-SHA256", iter, salt: r.kdf.salt }, iv: r.iv, ct: r.ct }));
+  bioRemove();
 }
 
 export function wipe() {
   key = null;
   localStorage.removeItem(STORE);
+  bioRemove();
+}
+
+// ---- fingerprint / face (WebAuthn PRF). The phone's secure hardware or password manager holds a passkey; only after
+// the person is verified does it give back a secret, and that secret decrypts the vault key. No secret = no key: this is
+// encryption, not a screen in front of an open vault. The passphrase keeps working.
+//   localStorage["subvault-bio"] = { v:1, id, prf, vs, iv, ct }   (vs = the vault salt it belongs to)
+const BIO_AAD = new TextEncoder().encode("subvault/bio/v1");
+const random = (n) => crypto.getRandomValues(new Uint8Array(n));
+const bioRec = () => { try { return JSON.parse(localStorage.getItem(BIO)); } catch { return null; } };
+export function bioRemove() { try { localStorage.removeItem(BIO); } catch {} }
+export function bioOn() {
+  const b = bioRec();
+  try { return !!b && b.vs === JSON.parse(localStorage.getItem(STORE)).kdf.salt; } catch { return false; }
+}
+export async function bioPossible() {
+  try { return !!window.PublicKeyCredential && (await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()); } catch { return false; }
+}
+async function bioKey(secret) {
+  const base = await crypto.subtle.importKey("raw", secret, "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(32), info: BIO_AAD }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+const bioFail = (e) => Object.assign(new Error(e?.name === "NotAllowedError" ? "האימות בוטל או לא הצליח. אפשר לנסות שוב, או להיכנס עם הסיסמה." : "הטלפון לא השלים את האימות. היכנס עם הסיסמה."), { cancelled: e?.name === "NotAllowedError" });
+async function bioSecret(id, prf) {
+  let c;
+  try {
+    c = await navigator.credentials.get({ publicKey: { challenge: random(32), allowCredentials: [{ type: "public-key", id: unb64(id) }], userVerification: "required", timeout: 60000, extensions: { prf: { eval: { first: unb64(prf) } } } } });
+  } catch (e) { throw bioFail(e); }
+  return c?.getClientExtensionResults().prf?.results?.first || null;
+}
+/** Turns the fingerprint on. The passphrase is asked for because the open vault's key cannot be copied out of memory. */
+export async function bioEnable(pass) {
+  const rec = JSON.parse(localStorage.getItem(STORE)), aes = { name: "AES-GCM", iv: unb64(rec.iv), additionalData: AAD };
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveBits"]);
+  const raw = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: unb64(rec.kdf.salt), iterations: rec.kdf.iter }, base, 256));
+  try {
+    try { await crypto.subtle.decrypt(aes, await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["decrypt"]), unb64(rec.ct)); } catch { throw new Error("סיסמה שגויה"); }
+    const prf = b64(random(32));
+    let c;
+    try {
+      c = await navigator.credentials.create({ publicKey: {
+        challenge: random(32), rp: { name: "Subvault" }, user: { id: random(16), name: "Subvault", displayName: "Subvault" },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }], timeout: 60000,
+        authenticatorSelection: { authenticatorAttachment: "platform", residentKey: "required", userVerification: "required" }, extensions: { prf: { eval: { first: unb64(prf) } } },
+      } });
+    } catch (e) { throw bioFail(e); }
+    const id = b64(c.rawId), ext = c.getClientExtensionResults().prf;
+    const secret = ext?.results?.first || (ext?.enabled ? await bioSecret(id, prf) : null);
+    if (!secret) throw new Error("הטלפון או הדפדפן הזה לא תומכים בפתיחה מוצפנת עם טביעת אצבע, ולכן היא לא הופעלה. הסיסמה ממשיכה לעבוד. אפשר לנסות ב-Chrome מעודכן, ולבחור במנהל הסיסמאות של Google כשהטלפון שואל איפה לשמור");
+    const iv = random(12), ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: BIO_AAD }, await bioKey(secret), raw);
+    localStorage.setItem(BIO, JSON.stringify({ v: 1, id, prf, vs: rec.kdf.salt, iv: b64(iv), ct: b64(ct) }));
+  } finally { raw.fill(0); }
+}
+export async function bioOpen() {
+  const b = bioRec(), secret = await bioSecret(b.id, b.prf);
+  try {
+    const raw = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(b.iv), additionalData: BIO_AAD }, await bioKey(secret), unb64(b.ct));
+    const k = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+    new Uint8Array(raw).fill(0);
+    const rec = JSON.parse(localStorage.getItem(STORE));
+    const data = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(rec.iv), additionalData: AAD }, k, unb64(rec.ct))));
+    key = k;
+    salt = unb64(rec.kdf.salt);
+    return data;
+  } catch {
+    throw new Error("הפתיחה עם טביעת אצבע לא הצליחה. היכנס עם הסיסמה והפעל אותה מחדש בהגדרות.");
+  }
 }
 
 /** Decrypts a sync/outbox envelope produced by sync/crypto.js (shared raw 256-bit key). */
