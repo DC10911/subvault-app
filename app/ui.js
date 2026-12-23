@@ -8,6 +8,20 @@ export function setTv(v) {
   try { v === "auto" ? localStorage.removeItem(KEY) : localStorage.setItem(KEY, v); } catch {}
   detect();
 }
+// ---- light / dark: like the phone, unless chosen
+const THEME = "subvault-theme", night = matchMedia("(prefers-color-scheme: dark)");
+export const themeChoice = () => { try { return localStorage.getItem(THEME) || "auto"; } catch { return "auto"; } };
+export function setTheme(v) {
+  try { v === "auto" ? localStorage.removeItem(THEME) : localStorage.setItem(THEME, v); } catch {}
+  paint();
+}
+function paint() {
+  const c = themeChoice(), dark = c === "dark" || (c === "auto" && night.matches);
+  root.classList.toggle("dark", dark);
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#15151b" : "#ffffff");
+}
+night.addEventListener("change", paint);
+paint();
 export const isTv = () => root.classList.contains("tv");
 export function detect() {
   const c = tvChoice();

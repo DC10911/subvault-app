@@ -7,6 +7,7 @@ A. Shipped inside the web app (browser)
 ---------------------------------------
 - TweetNaCl.js 1.0.3 (app/vendor/nacl-fast.min.js) — Unlicense (public domain). https://github.com/dchest/tweetnacl-js
 - blakejs blake2b (app/vendor/blake2b.js) — MIT. Copyright (c) the blakejs authors. https://github.com/dcposch/blakejs
+- Rubik font (app/fonts/rubik-*.woff2) — SIL Open Font License 1.1 (app/fonts/OFL.txt). Copyright 2015 The Rubik Project Authors. https://github.com/googlefonts/rubik
 
 B. Installed by the cloud sync job (npm, not shipped in this repository)
 -----------------------------------------------------------------------
@@ -117,4 +118,3 @@ ISC: https://opensource.org/license/isc-license-txt
 MIT-0 (nodemailer): https://opensource.org/license/mit-0
 Unlicense (TweetNaCl.js): https://unlicense.org
 
-Font: IBM Plex Sans Hebrew (app/fonts) - Copyright IBM Corp. - SIL Open Font License 1.1, full text in fonts/OFL.txt
