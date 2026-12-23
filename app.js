@@ -259,7 +259,37 @@ function startDemo() {
   render();
   scrollTo(0, 0);
 }
-function showLock(create = false) {
+/** Fingerprint / face. quiet = offered by the app when it opens: a refusal just leaves the lock screen as it is. */
+let bioAsking = false, bioCan = false;
+vault.bioPossible().then((v) => { bioCan = v; if (state) render(); });
+async function bioUnlock(quiet) {
+  if (bioAsking || state) return;
+  bioAsking = true;
+  try {
+    const data = await vault.bioOpen();
+    if (state) return;
+    state = { ...blank(), ...data };
+    close();
+    afterUnlock();
+  } catch (e) {
+    if (!state && !(quiet && e.cancelled)) $("#formError").textContent = e.message;
+  } finally { bioAsking = false; }
+}
+function bioDialog() {
+  open("פתיחה עם טביעת אצבע", `<p>הזן פעם אחת את סיסמת הכספת, ואז אשר עם האצבע. מכאן והלאה האצבע פותחת את הכספת.</p>
+     <label for="pass">סיסמת הכספת</label><input id="pass" name="pass" type="password" required autocomplete="current-password">
+     <small>אם הטלפון שואל איפה לשמור מפתח גישה, בחר במנהל הסיסמאות של Google. גם קוד הנעילה של הטלפון יכול לפתוח את הכספת. הסיסמה ממשיכה לעבוד, ובלעדיה אי אפשר לעבור לטלפון אחר, אז אל תשכח אותה.</small>`,
+    submitBtn("המשך"), async (d) => {
+      await vault.bioEnable(String(d.get("pass")));
+      state.bioAsked = true;
+      log("כספת", "פתיחה עם טביעת אצבע הופעלה");
+      await save();
+      close();
+      toast("הופעל. בפתיחה הבאה מספיקה האצבע");
+      render();
+    });
+}
+function showLock(create = false, ask = false) {
   connect.drop();
   state = null;
   sync = null;
@@ -271,13 +301,13 @@ function showLock(create = false) {
   document.body.classList.add("locked");
   $("#nav").hidden = true;
   $("#main").innerHTML = "";
-  const first = !vault.exists();
+  const first = !vault.exists(), bio = !first && vault.bioOn();
   if (first && !create) { close(); return welcome(); }
   open(
     first ? "בוחרים סיסמה" : "פתיחת הכספת",
     (first
       ? `<p>הסיסמה מצפינה את כל מה שנשמר בטלפון. קל לזכור משפט של כמה מילים. <b>אין דרך לשחזר אותה.</b></p>`
-      : `<p>הזן את סיסמת הכספת.</p>`) +
+      : bio ? `<button type="button" class="primary biobtn" data-action="biounlock">פתיחה עם טביעת אצבע</button><p>או עם הסיסמה:</p>` : `<p>הזן את סיסמת הכספת.</p>`) +
       `<label for="pass">סיסמת כספת (12 תווים לפחות)</label><input id="pass" name="pass" type="password" minlength="12" required autocomplete="${first ? "new-password" : "current-password"}">` +
       (first
         ? `<label for="again">אימות סיסמה</label><input id="again" name="again" type="password" minlength="12" required autocomplete="new-password">
@@ -298,6 +328,7 @@ function showLock(create = false) {
     },
     { locked: true, flow: true },
   );
+  if (bio && ask && !document.hidden) bioUnlock(true);
 }
 
 /** The cancellation agent checks the inbox by itself while a cancellation waits for confirmation (at most every 3 hours). */
@@ -332,11 +363,11 @@ function afterUnlock() {
   }
 }
 
-async function relock() {
+async function relock(ask = false) {
   if (demoOn) return leaveDemo();
   close();
   await vault.lock();
-  showLock();
+  showLock(false, ask);
 }
 for (const ev of ["pointerdown", "keydown", "scroll"]) addEventListener(ev, () => (lastActivity = Date.now()), { passive: true });
 // The sync keeps running in the cloud while the app is locked (it is followed again after unlocking),
@@ -348,7 +379,7 @@ setInterval(() => {
 }, 15000);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) hiddenAt = Date.now();
-  else if (state && !demoOn && hiddenAt && Date.now() - hiddenAt > Math.min(lockMs(), 60000) && !codeWindowOpen()) relock();
+  else if (state && !demoOn && hiddenAt && Date.now() - hiddenAt > Math.min(lockMs(), 60000) && !codeWindowOpen()) relock(true);
   else refreshQuietly();
 });
 
@@ -682,7 +713,7 @@ async function sha256Hex(text) {
 function codeUpdateText() {
   const h = pendingCode.hash;
   return `<p>גרסה חדשה של הקוד שרץ ב-GitLab מוכנה: <b dir="ltr">${esc(pendingCode.version)}</b> (במקום <span dir="ltr">${esc(pendingCode.from)}</span>). הקוד הזה נכנס לחשבונות שלך, ולכן הוא מותקן רק באישור שלך.</p>
-    <p class="muted">טביעת אצבע (SHA-256): <code dir="ltr">${esc(h.slice(0, 16))}…${esc(h.slice(-8))}</code>. עד האישור לא יופעל סנכרון חדש מהאפליקציה.</p>`;
+    <p class="muted">חתימת הקוד (SHA-256): <code dir="ltr">${esc(h.slice(0, 16))}…${esc(h.slice(-8))}</code>. עד האישור לא יופעל סנכרון חדש מהאפליקציה.</p>`;
 }
 function codeUpdatePanel() {
   return pendingCode ? `<section class="panel attention"><h2>עדכון לקוד הסנכרון בענן</h2>${codeUpdateText()}${btn("אישור והתקנה", "approvecode", "", "primary")}</section>` : "";
@@ -989,6 +1020,7 @@ function waiting() {
   if (sync?.mails.some((m) => m.ok === false)) out.push(todo("תיבת דואר לא מחוברת", "הסנכרון שלה נכשל", btn("לפרטים", "accounts", "", "secondary small"), "bad"));
   if (c.length) out.push(todo(c.length === 1 ? "זוהה מנוי אפשרי אחד" : `זוהו ${c.length} מנויים אפשריים`, "אשר רק מה שאתה מזהה. עד אז הם לא נספרים", btn("לבדיקה", "subs", "", "primary small")));
   for (const list of I.duplicates(perCard())) out.push(todo(`${esc(list[0].name)} מחויב פעמיים`, list.map((x) => esc(cardName(x.card, x.account))).join(" + "), btn("השוואה", "subs", "", "secondary small")));
+  if (bioCan && !demoOn && !state.bioAsked && !vault.bioOn()) out.push(todo("כניסה עם טביעת אצבע", "במקום להקליד סיסמה בכל פתיחה", btn("הפעלה", "bioon", "", "primary small") + btn("לא עכשיו", "biolater", "", "ghost small")));
   if (bankCards().length && !state.push?.verifiedAt) out.push(todo("התראות על כסף שנכנס או יורד", "עדיין לא פעילות במכשיר הזה", btn("הפעלה", "bank", "", "secondary small")));
   return out.join("");
 }
@@ -1058,7 +1090,7 @@ function cardPage() {
   const full = COMPANIES[c.company]?.name || c.label;
   return (
     `<section class="cardhead full c-${esc(c.company)}"><h1>${esc(c.label)}</h1>${c.label !== full ? `<p>${esc(full)}</p>` : ""}${m && !bank ? `<strong dir="ltr">${esc(fmt(m.total, "ILS"))}</strong><p>חיובים ב${monthName(m.ym)}, בלי עסקאות בתשלומים</p>` : ""}</section>` +
-    verifyPanel() +
+    (c.file ? "" : codeUpdatePanel()) + verifyPanel() +
     `<section class="panel"><h2>החיבור</h2>${c.file ? `<span class="tag ${isStale(c, today()) ? "warn" : "ok"}">מקובץ</span><small>החיובים ידועים עד ${esc(dd(c.to || ""))}. הנתונים לא מתעדכנים לבד.</small>` : cardStatus(c)}
       <div class="flex">${c.file ? btn("קובץ חדש", "newfile", c.slot, "primary small") + btn("מעבר לחיבור אוטומטי", "flowauto", c.company, "secondary small") : syncBtn("card:" + c.slot) + (bank ? "" : btn("הוספת קובץ חיובים", "newfile", "co:" + c.company, "secondary small")) + btn("עדכון פרטים", "editcard", c.slot, "ghost small")}${btn("שינוי שם", "rename", c.slot, "ghost small")}${btn("הסרה", c.file ? "rmfile" : "rmcard", c.slot, "danger small")}</div></section>` +
     (bank ? `<section class="panel"><h2>יתרה</h2>${balances()}${btn("כל התנועות", "bank", "", "secondary")}</section>` : "") +
@@ -1371,7 +1403,7 @@ async function finishVerify(run) {
     if (r.bank && !state.watch) { state.watch = { on: true, n: "best" }; log(card.label, "עדכון אוטומטי של העו״ש הופעל"); }
     applyWatch().catch(() => {});
   } else {
-    const msg = !mine ? syncError || "הבדיקה לא הסתיימה. נסה שוב." : calStep(r) || (verifying.sms && r.errorType === "INVALID_PASSWORD" ? "כאל לא קיבלה את תעודת הזהות או את 4 הספרות ולא שלחה קוד." + (r.calSaid ? ` כאל השיבה: "${r.calSaid}".` : "") + " בדוק שהספרות הן של כרטיס פעיל שלך בכאל (כמו שאתה מזין באפליקציה של כאל)." : CARD_ERRORS[r.errorType]) || "שגיאה: " + (r.errorMessage || r.errorType);
+    const msg = !mine ? syncError || "הבדיקה לא הסתיימה. נסה שוב." : calStep(r) || (verifying.sms && r.errorType === "INVALID_PASSWORD" ? "כאל לא קיבלה את תעודת הזהות או את 4 הספרות ולא שלחה קוד." + (r.calSaid ? ` כאל השיבה: "${r.calSaid}".` : "") + " בדוק שהספרות הן של כרטיס פעיל שלך בכאל (כמו שאתה מזין באפליקציה של כאל)." : CARD_ERRORS[r.errorType]) || plainError(r);
     verifying = { ...verifying, phase: "fail", msg, diag: mine ? r.diag : null };
     log(card.label, "האימות נכשל: " + msg);
   }
@@ -1385,6 +1417,10 @@ function diagHtml(r) {
   const text = r.diag.join("\n");
   return `<details class="diag"><summary>פרטים טכניים לאבחון (בלי מידע אישי)</summary><pre dir="ltr">${esc(text)}</pre></details>`;
 }
+/** An error page that arrived instead of data, in words. */
+const plainError = (r) => (/is not valid JSON|Unexpected token/.test(r.errorMessage || "") ? "האתר דחה את הבקשה והחזיר דף שגיאה במקום נתונים." : "שגיאה: " + (r.errorMessage || r.errorType));
+/** The last failure came from sync code that has been replaced since (or is about to be): it says nothing about the new one. */
+const oldFailure = (r) => { const now = isGL() && (pendingCode?.version || state.gh.bundle); return !!now && !r.ok && r.code !== now; };
 function cardStatus(card) {
   if (demoOn) return `<span class="tag">לדוגמה, לא מחובר</span>`;
   const r = sync?.cards.find((c) => c.slot === card.slot);
@@ -1394,9 +1430,9 @@ function cardStatus(card) {
   if (r.ok) return `<span class="tag ok">${r.verifiedBy === "sms" ? "אומת בקוד SMS" : "מחובר ומאומת"}</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.txns.length} חיובים ב-13 חודשים${r.needsManual ? " · לא נבדק אוטומטית (צריך קוד SMS): לחץ \"סנכרון\"" : ""}</small>${r.partial ? `<small class="error">${esc(partialText(r))}</small>` : ""}`;
   if (r.errorType === "NEEDS_MANUAL") return `<span class="tag warn">ממתין לאימות</span><small>לחץ "סנכרון" ליד החשבון והזן את קוד ה-SMS מכאל</small>`;
   const unknownPage = /UNKNOWN_ERROR/.test(r.errorMessage || "");
-  const msg = calStep(r) || CARD_ERRORS[r.errorType] || (unknownPage ? (card.company === "visaCal" && card.method !== "quick" ? "אחרי הכניסה האתר הציג מסך לא מוכר (לרוב בקשת קוד SMS או שינוי בממשק). בכאל מומלץ לעבור לכניסה עם תעודת זהות + 4 ספרות + קוד SMS: עדכון פרטים." : "אחרי הכניסה האתר הציג מסך לא מוכר. ביומן הריצה מופיע תיאור המסך (שורות cal-diag) לאבחון.") : "שגיאה: " + (r.errorMessage || r.errorType));
+  const msg = calStep(r) || CARD_ERRORS[r.errorType] || (unknownPage ? (card.company === "visaCal" && card.method !== "quick" ? "אחרי הכניסה האתר הציג מסך לא מוכר (לרוב בקשת קוד SMS או שינוי בממשק). בכאל מומלץ לעבור לכניסה עם תעודת זהות + 4 ספרות + קוד SMS: עדכון פרטים." : "אחרי הכניסה האתר הציג מסך לא מוכר. ביומן הריצה מופיע תיאור המסך (שורות cal-diag) לאבחון.") : plainError(r));
   const said = r.calSaid ? `<small class="error">כאל השיבה: "${esc(r.calSaid)}"</small>` : "";
-  return `<span class="tag bad">שגיאה</span><small class="error">${esc(quick && r.errorType === "INVALID_PASSWORD" ? "כאל לא קיבלה את תעודת הזהות / 4 הספרות ולכן לא שלחה קוד." : msg)}${r.skipped ? " · מושהה בסנכרון האוטומטי. לחיצה על \"סנכרון\" מנסה שוב ושולחת קוד." : ""}</small>${said}${diagHtml(r)}${r.txns?.length ? `<small>מוצגים נתונים קודמים${r.lastOkAt ? " מ-" + esc(when(r.lastOkAt)) : ""}</small>` : ""}`;
+  return `<span class="tag bad">לא התחבר</span><small>הניסיון האחרון: ${esc(when(r.checkedAt))}${oldFailure(r) ? `. הוא רץ עם גרסה קודמת של הסנכרון. ${pendingCode ? "אשר את העדכון ואז לחץ" : "לחץ"} \"סנכרון\" כדי לנסות עם הגרסה החדשה.` : ""}</small><small class="error">${esc(quick && r.errorType === "INVALID_PASSWORD" ? "כאל לא קיבלה את תעודת הזהות / 4 הספרות ולכן לא שלחה קוד." : msg)}${r.skipped ? " · מושהה בסנכרון האוטומטי. לחיצה על \"סנכרון\" מנסה שוב ושולחת קוד." : ""}</small>${said}${diagHtml(r)}${r.txns?.length ? `<small>מוצגים נתונים קודמים${r.lastOkAt ? " מ-" + esc(when(r.lastOkAt)) : ""}</small>` : ""}`;
 }
 function mailStatus(m) {
   const r = sync?.mails.find((x) => x.slot === m.slot);
@@ -1482,11 +1518,12 @@ function settings() {
   return (
     codeUpdatePanel() +
     `<section class="panel"><h2>אבטחת הכספת בטלפון</h2>
-      <p class="muted">כל מה שבטלפון (הטוקן, מפתח ההצפנה, המנויים) שמור מוצפן בסיסמת הכספת. בלי הסיסמה אין דרך לפתוח אותו.</p>
+      <p class="muted">כל מה שבטלפון (הטוקן, מפתח ההצפנה, המנויים) שמור מוצפן. פותחים אותו רק עם סיסמת הכספת, או עם טביעת אצבע אם הפעלת אותה.</p>
       <label>נעילה אוטומטית אחרי חוסר פעילות</label>
       <div class="seg">${[1, 5, 15, 30].map((m) => `<button type="button" class="${m === lockMin ? "on" : ""}" data-action="setlock" data-id="${m}">${m} דק׳</button>`).join("")}</div>
       <small>וגם כשהאפליקציה ברקע יותר מדקה. סנכרון שרץ ממשיך בענן גם כשהכספת נעולה ומוצג שוב אחרי פתיחה.</small>
-      <div class="flex">${btn("נעילה עכשיו", "lock", "", "primary")}${btn("החלפת סיסמת כספת", "changepass", "", "ghost")}</div></section>` +
+      <h3>טביעת אצבע</h3><p class="muted">${vault.bioOn() ? "פעילה. האצבע (או קוד הנעילה של הטלפון) פותחת את הכספת במכשיר הזה." : bioCan ? "כבויה. אפשר לפתוח את הכספת עם האצבע במקום להקליד סיסמה." : "המכשיר או הדפדפן הזה לא מציע אימות עם טביעת אצבע."}</p>${vault.bioOn() ? btn("כיבוי טביעת אצבע", "biooff", "", "ghost") : bioCan ? btn("הפעלת טביעת אצבע", "bioon", "", "primary") : ""}
+      <h3>נעילה וסיסמה</h3><div class="flex">${btn("נעילה עכשיו", "lock", "", "secondary")}${btn("החלפת סיסמת כספת", "changepass", "", "ghost")}</div></section>` +
     `<section class="panel"><h2>חיבור לענן (${state.gh ? SVC() : "לא מחובר"})</h2>${
       state.gh
         ? `<dl class="kv"><dt>מאגר</dt><dd dir="ltr">${esc(state.gh.owner + "/" + state.gh.repo)}</dd><dt>ענף</dt><dd dir="ltr">${esc(state.gh.branch)}</dd>
@@ -1511,7 +1548,7 @@ function settings() {
       <dt>ענף data במאגר</dt><dd>קבצים מוצפנים בלבד: תוצאות סנכרון, קבלות שליחה, בקשת קוד SMS.</dd>
       <dt>יומן הריצה ב-GitLab</dt><dd>שלבים ותוצאות. סיסמאות, תעודות זהות וטוקנים מוסתרים ב-[MASKED].</dd></dl></details></section>` +
     `<section class="panel"><h2>אזור מסוכן</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-" + SVC(), "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
-    `<p class="muted full">Subvault 5.0.0 · <a href="LICENSE.txt" target="_blank" rel="noopener">רישיון</a> · <a href="THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">רכיבי צד שלישי</a></p>`
+    `<p class="muted full">Subvault 5.1.0 · <a href="LICENSE.txt" target="_blank" rel="noopener">רישיון</a> · <a href="THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">רכיבי צד שלישי</a></p>`
   );
 }
 
@@ -1527,11 +1564,13 @@ function changePassDialog() {
       const n1 = String(d.get("new1")), n2 = String(d.get("new2"));
       if (n1 !== n2) throw new Error("שתי הסיסמאות החדשות לא זהות");
       if (n1 === String(d.get("old"))) throw new Error("הסיסמה החדשה זהה לנוכחית");
+      const hadBio = vault.bioOn();
       await vault.changePass(String(d.get("old")), n1, state);
       log("כספת", "סיסמת הכספת הוחלפה");
       await save();
       close();
-      toast("סיסמת הכספת הוחלפה");
+      toast(hadBio ? "הסיסמה הוחלפה. הפעל מחדש את טביעת האצבע בהגדרות" : "סיסמת הכספת הוחלפה");
+      render();
     },
   );
 }
@@ -1874,6 +1913,16 @@ document.addEventListener("click", async (e) => {
         }
         break;
       case "lock": relock(); break;
+      case "biounlock": bioUnlock(); break;
+      case "bioon": bioDialog(); break;
+      case "biolater": state.bioAsked = true; await save(); render(); break;
+      case "biooff":
+        if (!confirm("לכבות את הפתיחה עם טביעת אצבע? מעכשיו תיכנס עם הסיסמה.")) return;
+        vault.bioRemove();
+        log("כספת", "פתיחה עם טביעת אצבע כובתה");
+        await save();
+        render();
+        break;
       case "enterotp": otpWaiting() ? otpDialog(pendingOtp) : toast("הקוד כבר לא בתוקף. הפעל סנכרון חדש"); break;
       case "movefilter": moveFilter = id; moveCount = 40; render(); break;
       case "moremoves": moveCount += 40; render(); break;
@@ -2061,4 +2110,4 @@ async function takeShared() {
   const key = await crypto.subtle.importKey("raw", Uint8Array.from(atob(m[1].replace(/-/g, "+").replace(/_/g, "/")), (x) => x.charCodeAt(0)), "AES-GCM", false, ["decrypt"]);
   sharedFile = new File([await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12) }, key, raw.slice(12))], "shared");
 }
-takeShared().catch(() => {}).finally(() => showLock());
+takeShared().catch(() => {}).finally(() => showLock(false, true));

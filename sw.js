@@ -1,5 +1,5 @@
 // App-shell cache only. GitHub API calls are cross-origin and never touched or cached here.
-const CACHE = "subvault-v5.0.0";
+const CACHE = "subvault-v5.1.0";
 const SHARED = "subvault-shared"; // one shared statement, encrypted, until the app reads it
 const RECEIPTS = "subvault-push-receipts"; // proof that a test alert really reached this device
 const SHELL = ["./", "index.html", "style.css", "app.js", "connect.js", "statement.js", "demo.js", "ui.js", "watch.js", "vault.js", "gh.js", "gl.js", "engine.js", "merchants.js", "insights.js", "sealedbox.js",
