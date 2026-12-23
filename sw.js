@@ -1,5 +1,5 @@
 // App-shell cache only. GitHub API calls are cross-origin and never touched or cached here.
-const CACHE = "subvault-v4.0.0";
+const CACHE = "subvault-v4.0.1";
 const RECEIPTS = "subvault-push-receipts"; // proof that a test alert really reached this device
 const SHELL = ["./", "index.html", "style.css", "app.js", "ui.js", "watch.js", "vault.js", "gh.js", "gl.js", "engine.js", "merchants.js", "insights.js", "sealedbox.js",
   "vendor/nacl-fast.min.js", "vendor/blake2b.js", "fonts/plex-hebrew-400.woff2", "fonts/plex-hebrew-600.woff2", "fonts/plex-latin-400.woff2", "fonts/plex-latin-600.woff2", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png"];
