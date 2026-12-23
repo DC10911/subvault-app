@@ -95,6 +95,22 @@ const CARD_ERRORS = {
   TWO_FACTOR_RETRIEVER_MISSING: "החברה דרשה קוד חד-פעמי (OTP). סנכרון אוטומטי אינו אפשרי לכרטיס הזה כרגע.",
   INVALID_SECRET: "הסוד השמור במאגר פגום. הסר את הכרטיס והוסף אותו מחדש.",
 };
+/** Cal, after the login itself worked: which step failed. The code marks come from sync/cal.js. */
+const CAL_STEPS = {
+  CAL_TOKEN: "הכניסה לכאל הצליחה, אבל כאל לא פתחה גישה לנתוני החשבון.",
+  CAL_CARDS: "הכניסה לכאל הצליחה, אבל כאל לא שלחה את רשימת הכרטיסים.",
+  CAL_NO_CARDS: "הכניסה לכאל הצליחה, אבל אין כרטיסים בחשבון הזה.",
+  CAL_CHARGES: "הכניסה לכאל הצליחה והכרטיסים נמצאו, אבל כאל דחתה את הבקשות לחיובים.",
+};
+function calStep(r) {
+  const k = /\b(CAL_[A-Z_]+):/.exec(r?.errorMessage || "")?.[1];
+  if (CAL_STEPS[k]) return CAL_STEPS[k] + " הפרטים והקוד שלך תקינים. נסה סנכרון נוסף בעוד כמה דקות.";
+  if (r?.stage === "code" && !CARD_ERRORS[r.errorType]) return "כאל שלחה קוד, אבל הכניסה לא הושלמה אחרי שהוא הוזן. נסה שוב עם קוד חדש.";
+  return "";
+}
+/** Charges that could not be read inside a login that worked: said out loud, not hidden. */
+const partialText = (r) =>
+  (r?.partial || []).map((p) => (p.failed ? `כרטיס ${p.account} לא נקרא הפעם` : `בכרטיס ${p.account} חסרים חיובים של ${p.months.map((m) => m.split("-").reverse().join("/")).join(", ")}`)).join(" · ");
 const MAIL_ERRORS = {
   AUTH: "הסיסמה נדחתה. ודא שזו סיסמת אפליקציה (לא הסיסמה הרגילה) ושגישת IMAP פעילה.",
   CONNECT: "לא ניתן להתחבר לשרת הדואר. ננסה שוב בסנכרון הבא.",
@@ -477,6 +493,7 @@ export function parseStages({ run, job, log, now = Date.now(), cardLabel = (n) =
       name === "browser" ? "התקנת דפדפן" :
       name === "card" ? "כניסה ל" + cardLabel(n) :
       name === "otp" ? "ממתין לקוד ה-SMS שלך (" + cardLabel(n) + ")" :
+      name === "charges" ? "קריאת החיובים, כרטיס אחרי כרטיס" :
       name === "mail" ? "סריקת " + mLabel(n) :
       name === "save" ? "שמירת התוצאות המוצפנות" : name === "done" ? "" : name;
     steps[steps.length - 1].end = t;
@@ -1219,7 +1236,7 @@ function verifyPanel() {
   const at = order.indexOf(v.phase === "ok" || v.phase === "fail" ? "done" : v.phase);
   const body =
     v.phase === "ok"
-      ? `<p class="notice ok"><b>החיבור ל${esc(name)} אומת${v.by === "sms" ? (card.company === "visaCal" ? " בקוד SMS שכאל שלחה לך" : " בקוד SMS") : ""}.</b> נכנסנו לחשבון באמת ונשלפו ${v.count} חיובים${v.cards ? " מ-" + v.cards + (v.bank ? " חשבונות" : " כרטיסים") : ""}.</p>${v.bank ? `<div class="flex">${btn("לעובר ושוב", "bank", "", "primary small")}</div>` : ""}`
+      ? `<p class="notice ok"><b>החיבור ל${esc(name)} אומת${v.by === "sms" ? (card.company === "visaCal" ? " בקוד SMS שכאל שלחה לך" : " בקוד SMS") : ""}.</b> נכנסנו לחשבון באמת ונשלפו ${v.count} חיובים${v.cards ? " מ-" + v.cards + (v.bank ? " חשבונות" : " כרטיסים") : ""}.</p>${v.partial ? `<p class="notice warn">${esc(v.partial)}. נסה סנכרון נוסף.</p>` : ""}${v.bank ? `<div class="flex">${btn("לעובר ושוב", "bank", "", "primary small")}</div>` : ""}`
       : v.phase === "fail"
         ? `<p class="notice bad"><b>האימות נכשל.</b> ${esc(v.msg || "")}</p>${v.diag ? diagHtml({ diag: v.diag }) : ""}<div class="flex">${btn("שליחת קוד חדש ואימות מחדש", "verifycard", v.slot, "primary small")}${btn("עדכון פרטים", "editcard", v.slot, "ghost small")}</div>`
         : `<ol class="stages">${steps.map(([k, l], i) => `<li class="${order.indexOf(k) === at ? (k === "code" ? "otp cur" : "cur") : ""}"><span class="ico">${order.indexOf(k) < at ? "✓" : order.indexOf(k) === at ? "●" : "○"}</span>${esc(l)}</li>`).join("")}</ol>
@@ -1253,12 +1270,12 @@ async function finishVerify(run) {
   const r = sync?.cards.find((c) => c.slot === slot);
   const mine = r && run?.id && String(r.runId) === String(run.id);
   if (mine && r.ok) {
-    verifying = { ...verifying, phase: "ok", by: r.verifiedBy, count: r.txns.length, cards: (r.accounts || []).length, bank: !!r.bank };
+    verifying = { ...verifying, phase: "ok", by: r.verifiedBy, count: r.txns.length, cards: (r.accounts || []).length, bank: !!r.bank, partial: partialText(r) };
     log(card.label, r.verifiedBy === "sms" ? "החיבור אומת בכניסה אמיתית עם קוד SMS" : "החיבור אומת בכניסה אמיתית");
     if (r.bank && !state.watch) { state.watch = { on: true, n: "best" }; log(card.label, "עדכון אוטומטי של העו״ש הופעל"); }
     applyWatch().catch(() => {});
   } else {
-    const msg = !mine ? syncError || "הבדיקה לא הסתיימה. נסה שוב." : (verifying.sms && r.errorType === "INVALID_PASSWORD" ? "כאל לא קיבלה את תעודת הזהות או את 4 הספרות ולא שלחה קוד." + (r.calSaid ? ` כאל השיבה: "${r.calSaid}".` : "") + " בדוק שהספרות הן של כרטיס פעיל שלך בכאל (כמו שאתה מזין באפליקציה של כאל)." : CARD_ERRORS[r.errorType]) || "שגיאה: " + (r.errorMessage || r.errorType);
+    const msg = !mine ? syncError || "הבדיקה לא הסתיימה. נסה שוב." : calStep(r) || (verifying.sms && r.errorType === "INVALID_PASSWORD" ? "כאל לא קיבלה את תעודת הזהות או את 4 הספרות ולא שלחה קוד." + (r.calSaid ? ` כאל השיבה: "${r.calSaid}".` : "") + " בדוק שהספרות הן של כרטיס פעיל שלך בכאל (כמו שאתה מזין באפליקציה של כאל)." : CARD_ERRORS[r.errorType]) || "שגיאה: " + (r.errorMessage || r.errorType);
     verifying = { ...verifying, phase: "fail", msg, diag: mine ? r.diag : null };
     log(card.label, "האימות נכשל: " + msg);
   }
@@ -1277,10 +1294,10 @@ function cardStatus(card) {
   const quick = card.company === "visaCal" && card.method === "quick";
   if (!r || (card.addedAt && Date.parse(r.checkedAt) < Date.parse(card.addedAt) && !r.skipped))
     return `<span class="tag warn">ממתין לאימות</span><small>${quick ? "יאומת כשכאל תשלח לך קוד SMS ותזין אותו באפליקציה" : "יאומת בכניסה האמיתית הראשונה שתצליח"}</small>`;
-  if (r.ok) return `<span class="tag ok">${r.verifiedBy === "sms" ? "אומת בקוד SMS" : "מחובר ומאומת"}</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.txns.length} חיובים ב-13 חודשים${r.needsManual ? " · לא נבדק אוטומטית (צריך קוד SMS): לחץ \"סנכרון\"" : ""}</small>`;
+  if (r.ok) return `<span class="tag ok">${r.verifiedBy === "sms" ? "אומת בקוד SMS" : "מחובר ומאומת"}</span><small>נבדק ${esc(when(r.checkedAt))} · ${r.txns.length} חיובים ב-13 חודשים${r.needsManual ? " · לא נבדק אוטומטית (צריך קוד SMS): לחץ \"סנכרון\"" : ""}</small>${r.partial ? `<small class="error">${esc(partialText(r))}</small>` : ""}`;
   if (r.errorType === "NEEDS_MANUAL") return `<span class="tag warn">ממתין לאימות</span><small>לחץ "סנכרון" ליד החשבון והזן את קוד ה-SMS מכאל</small>`;
   const unknownPage = /UNKNOWN_ERROR/.test(r.errorMessage || "");
-  const msg = CARD_ERRORS[r.errorType] || (unknownPage ? (card.company === "visaCal" && card.method !== "quick" ? "אחרי הכניסה האתר הציג מסך לא מוכר (לרוב בקשת קוד SMS או שינוי בממשק). בכאל מומלץ לעבור לכניסה עם תעודת זהות + 4 ספרות + קוד SMS: עדכון פרטים." : "אחרי הכניסה האתר הציג מסך לא מוכר. ביומן הריצה מופיע תיאור המסך (שורות cal-diag) לאבחון.") : "שגיאה: " + (r.errorMessage || r.errorType));
+  const msg = calStep(r) || CARD_ERRORS[r.errorType] || (unknownPage ? (card.company === "visaCal" && card.method !== "quick" ? "אחרי הכניסה האתר הציג מסך לא מוכר (לרוב בקשת קוד SMS או שינוי בממשק). בכאל מומלץ לעבור לכניסה עם תעודת זהות + 4 ספרות + קוד SMS: עדכון פרטים." : "אחרי הכניסה האתר הציג מסך לא מוכר. ביומן הריצה מופיע תיאור המסך (שורות cal-diag) לאבחון.") : "שגיאה: " + (r.errorMessage || r.errorType));
   const said = r.calSaid ? `<small class="error">כאל השיבה: "${esc(r.calSaid)}"</small>` : "";
   return `<span class="tag bad">שגיאה</span><small class="error">${esc(quick && r.errorType === "INVALID_PASSWORD" ? "כאל לא קיבלה את תעודת הזהות / 4 הספרות ולכן לא שלחה קוד." : msg)}${r.skipped ? " · מושהה בסנכרון האוטומטי. לחיצה על \"סנכרון\" מנסה שוב ושולחת קוד." : ""}</small>${said}${diagHtml(r)}${r.txns?.length ? `<small>מוצגים נתונים קודמים${r.lastOkAt ? " מ-" + esc(when(r.lastOkAt)) : ""}</small>` : ""}`;
 }
@@ -1395,7 +1412,7 @@ function settings() {
       <dt>ענף data במאגר</dt><dd>קבצים מוצפנים בלבד: תוצאות סנכרון, קבלות שליחה, בקשת קוד SMS.</dd>
       <dt>יומן הריצה ב-GitLab</dt><dd>שלבים ותוצאות. סיסמאות, תעודות זהות וטוקנים מוסתרים ב-[MASKED].</dd></dl></details></section>` +
     `<section class="panel"><h2>אזור מסוכן</h2><div class="flex">${state.gh ? btn("מחיקת כל הסודות מ-" + SVC(), "wipesecrets", "", "danger") : ""}${btn("מחיקת הכספת מהמכשיר", "wipe", "", "danger")}</div></section>` +
-    `<p class="muted full">Subvault 4.0.0 · <a href="LICENSE.txt" target="_blank" rel="noopener">רישיון</a> · <a href="THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">רכיבי צד שלישי</a></p>`
+    `<p class="muted full">Subvault 4.0.1 · <a href="LICENSE.txt" target="_blank" rel="noopener">רישיון</a> · <a href="THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">רכיבי צד שלישי</a></p>`
   );
 }
 
