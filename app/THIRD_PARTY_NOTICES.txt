@@ -116,3 +116,5 @@ BSD-2-Clause / BSD-3-Clause: https://opensource.org/license/bsd-2-clause , https
 ISC: https://opensource.org/license/isc-license-txt
 MIT-0 (nodemailer): https://opensource.org/license/mit-0
 Unlicense (TweetNaCl.js): https://unlicense.org
+
+Font: IBM Plex Sans Hebrew (app/fonts) - Copyright IBM Corp. - SIL Open Font License 1.1, full text in fonts/OFL.txt

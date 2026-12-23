@@ -108,7 +108,27 @@ export function glClient({ owner, repo, token, projectId }, fetchFn = (...a) => 
     },
     async removeSchedules() {
       const list = await call(`/projects/${pid()}/pipeline_schedules?per_page=100`);
-      for (const x of list) if (x.description === "subvault daily") await call(`/projects/${pid()}/pipeline_schedules/${x.id}`, { method: "DELETE", allow404: true });
+      for (const x of list) if (/^subvault (daily|bank)$/.test(x.description)) await call(`/projects/${pid()}/pipeline_schedules/${x.id}`, { method: "DELETE", allow404: true });
+    },
+    /** The frequent bank check: cron = null turns it off. Writes only when something really changes. */
+    async setBankSchedule(cron, ref) {
+      const base = `/projects/${pid()}/pipeline_schedules`;
+      const have = (await call(base + "?per_page=100")).find((x) => x.description === "subvault bank");
+      if (!cron) return have?.active ? call(`${base}/${have.id}`, { method: "PUT", body: { active: false } }) : null;
+      const want = { ref, cron, cron_timezone: "Asia/Jerusalem", active: true };
+      if (have && have.cron === cron && have.active) return have;
+      if (have) return call(`${base}/${have.id}`, { method: "PUT", body: want });
+      // created stopped, and started only when it is limited to the bank accounts
+      const made = await call(base, { method: "POST", body: { description: "subvault bank", ...want, active: false } });
+      await call(`${base}/${made.id}/variables`, { method: "POST", body: { key: "INPUT_ONLY", value: "banks" } });
+      return call(`${base}/${made.id}`, { method: "PUT", body: { active: true } });
+    },
+    /** Compute minutes GitLab counted this month for the personal namespace; null when it does not say. */
+    async minutesUsed(month) {
+      const r = await call("https://gitlab.com/api/graphql", { method: "POST", body: { query: "{ ciMinutesUsage(first: 3) { nodes { monthIso8601 minutes } } }" } }).catch(() => null);
+      const n = r?.data?.ciMinutesUsage?.nodes;
+      if (!Array.isArray(n)) return null;
+      return n.find((x) => String(x.monthIso8601).startsWith(month))?.minutes ?? 0;
     },
     /** The token's own record: name, scopes, expiry (GET /personal_access_tokens/self). */
     tokenInfo() {
