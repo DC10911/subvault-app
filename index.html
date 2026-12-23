@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://api.github.com https://gitlab.com; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'" />
   <meta name="referrer" content="no-referrer" />
-  <meta name="theme-color" content="#dfe7da" />
+  <meta name="theme-color" content="#ffffff" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-title" content="Subvault" />
   <title>Subvault · המנויים שלי</title>
@@ -17,7 +17,6 @@
 <body class="locked">
   <header class="top">
     <div class="brand"><b>Subvault</b></div>
-    <button id="lockBtn" class="ghost small" hidden>נעילה</button>
   </header>
 
   <main id="main">
@@ -25,18 +24,17 @@
   </main>
 
   <nav id="nav" aria-label="ניווט ראשי" hidden>
-    <button data-page="home"><svg viewBox="0 0 24 24"><path d="M3 10L12 3L21 10V21H15V14H9V21H3Z"/></svg><span>בית</span></button>
+    <button data-page="home"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></svg><span>בית</span></button>
+    <button data-page="subs"><svg viewBox="0 0 24 24"><path d="M20 12A8 8 0 1 1 17 5.8 M20 3V7.5H15.5"/></svg><span>מנויים</span></button>
     <button data-page="bank"><svg viewBox="0 0 24 24"><path d="M7 4V18 M3 14L7 18L11 14 M17 20V6 M13 10L17 6L21 10"/></svg><span>עו״ש</span></button>
-    <button data-page="subs"><svg viewBox="0 0 24 24"><path d="M4 5H20V19H4Z M8 10H16 M8 14H13"/></svg><span>מנויים</span></button>
-    <button data-page="accounts"><svg viewBox="0 0 24 24"><path d="M2 6H22V19H2Z M2 10H22 M6 15H10"/></svg><span>חשבונות</span></button>
-    <button data-page="cancel"><svg viewBox="0 0 24 24"><path d="M21 12A9 9 0 1 1 12 3A9 9 0 0 1 21 12 M8 12L11 15L16 9"/></svg><span>ביטולים</span></button>
-    <button data-page="settings"><svg viewBox="0 0 24 24"><path d="M12 15A3 3 0 1 0 12 9A3 3 0 0 0 12 15Z M4 12H2 M22 12H20 M12 4V2 M12 22V20 M5.6 5.6L4.2 4.2 M19.8 19.8L18.4 18.4 M18.4 5.6L19.8 4.2 M4.2 19.8L5.6 18.4"/></svg><span>הגדרות</span></button>
+    <button data-page="more"><svg viewBox="0 0 24 24"><path d="M4 7H20 M4 12H20 M4 17H20"/></svg><span>עוד</span></button>
   </nav>
 
-  <dialog id="modal">
+  <dialog id="modal" aria-labelledby="modalTitle">
     <form id="form" novalidate>
-      <div class="modalhead"><h2 id="modalTitle"></h2><button type="button" class="icon" id="modalClose" aria-label="סגירה">×</button></div>
+      <div class="modalhead"><button type="button" class="ghost small backlink" id="modalBack" hidden>חזרה</button><h2 id="modalTitle" tabindex="-1"></h2><button type="button" class="icon" id="modalClose" aria-label="סגירה">×</button></div>
       <div id="fields"></div>
+      <p id="flowStatus" class="sr" role="status"></p>
       <p id="formError" class="error" role="alert"></p>
       <div id="actions" class="actions"></div>
     </form>
